@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os/exec"
-	"path"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -128,18 +128,11 @@ func (s *Server) routes(static fs.FS) {
 		method, p, _ := strings.Cut(spec, " ")
 		s.mux.HandleFunc(method+" "+base+p, s.wrap(h))
 	}
-	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) { fail(w, sql.ErrNoRows) })
-	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if static == nil || r.Method != "GET" && r.Method != "HEAD" {
-			http.NotFound(w, r)
-			return
-		}
-		file := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-		if _, e := fs.Stat(static, file); e != nil {
-			r.URL.Path = "/"
-		}
-		http.FileServerFS(static).ServeHTTP(w, r)
-	})
+	missing := func(w http.ResponseWriter, _ *http.Request) { fail(w, sql.ErrNoRows) }
+	s.mux.HandleFunc("/api", missing)
+	s.mux.HandleFunc("/api/", missing)
+	s.mux.HandleFunc("/healthz", missing)
+	s.mux.HandleFunc("/", frontend(static))
 }
 
 func respond(w http.ResponseWriter, status int, v any) {
@@ -277,6 +270,27 @@ func (s *Server) lock(k cf.Key) func() {
 	return m.Unlock
 }
 
+var releaseVersion = regexp.MustCompile(`\bmain\.Version=([0-9]+\.[0-9]+\.[0-9]+)`)
+
+func cloudflaredVersion(binary string) string {
+	build, err := buildinfo.ReadFile(binary)
+	if err != nil {
+		return ""
+	}
+	for _, setting := range build.Settings {
+		if setting.Key != "-ldflags" {
+			continue
+		}
+		if found := releaseVersion.FindStringSubmatch(setting.Value); len(found) == 2 {
+			return "cloudflared version " + found[1]
+		}
+	}
+	if build.Main.Version == "" || build.Main.Version == "(devel)" {
+		return ""
+	}
+	return "cloudflared version " + build.Main.Version
+}
+
 func (s *Server) info(_ *request) (any, error) {
 	var count int
 	if e := s.db.QueryRow("SELECT count(*) FROM tunnel_runners").Scan(&count); e != nil {
@@ -285,12 +299,7 @@ func (s *Server) info(_ *request) (any, error) {
 	binary, e := exec.LookPath(s.cfg.CloudflaredBinary)
 	version := ""
 	if e == nil {
-		if build, err := buildinfo.ReadFile(
-			binary,
-		); err == nil && build.Main.Version != "" &&
-			build.Main.Version != "(devel)" {
-			version = "cloudflared version " + build.Main.Version
-		}
+		version = cloudflaredVersion(binary)
 	}
 	return M{
 		"version":                  "1.0.0",

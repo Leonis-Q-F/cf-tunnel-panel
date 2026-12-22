@@ -1,0 +1,27 @@
+services:
+  panel:
+    build: .
+    image: cf-tunnel-panel:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      PANEL_LISTEN_ADDR: ":8080"
+      PANEL_DATA_DIR: /data
+      PANEL_SESSION_TTL: 24h
+      PANEL_PROBE_TIMEOUT: 5s
+      PANEL_LOG_RING_SIZE: "500"
+      PANEL_ALLOW_LOOPBACK_PROBE: "true"
+      # 仅在所有请求都经过受信任的反向代理时开启。
+      PANEL_TRUST_PROXY: "false"
+      # 首次启动可同时设置管理员用户名和密码，留空时使用一次性初始化令牌。
+      PANEL_ADMIN_USER: ${PANEL_ADMIN_USER:-}
+      PANEL_ADMIN_PASSWORD: ${PANEL_ADMIN_PASSWORD:-}
+      # 留空时生成 /data/master.key。已初始化的数据库须继续使用原主密钥。
+      PANEL_MASTER_KEY: ${PANEL_MASTER_KEY:-}
+    volumes:
+      # 若改为绑定宿主机目录，请先为 UID 1000、GID 1000 提供读写权限。
+      - panel-data:/data
+
+volumes:
+  panel-data:

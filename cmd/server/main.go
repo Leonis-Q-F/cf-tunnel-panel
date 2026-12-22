@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"log"
 	"net/http"
 	"os"
@@ -22,6 +23,11 @@ func main() {
 }
 
 func run() error {
+	check := flag.Bool("healthcheck", false, "检查本机面板健康状态")
+	flag.Parse()
+	if *check {
+		return healthcheck(config.ListenAddr())
+	}
 	cfg, e := config.Load()
 	if e != nil {
 		return e

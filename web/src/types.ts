@@ -31,6 +31,7 @@ export type Profile = Account & {
   token_mask: string
   default_account_id: string
   is_active: boolean
+  created_at: string
   updated_at: string
 }
 export type Zone = Account & { account_id: string; status: string }
@@ -72,7 +73,10 @@ export type Tunnel = Connections & {
   account_id: string
   status: 'healthy' | 'degraded' | 'down' | 'inactive'
   config_src: 'cloudflare' | 'local'
+  remote_config: boolean
   created_at: string
+  conns_active_at: string
+  conns_inactive_at: string
   runner: Runner
 }
 export type Detail = { tunnel: Tunnel; config_state: Config; runner: Runner; backup_count: number }
@@ -95,13 +99,16 @@ export type Origin = { [K in keyof Options]?: Options[K] | null } & {
   unknown_fields?: object
   raw_duration_warnings?: string[]
 }
-export type Fallback = { service: string; origin_request: Origin; unknown_fields: object }
-export type Rule = Fallback & { index: number; hostname: string; path: string }
+export type Fallback = { hostname: string; service: string; origin_request: Origin; unknown_fields: object }
+export type Rule = Fallback & { index: number; path: string }
 export type Config = {
-  source: string
+  account_id: string
+  tunnel_id: string
+  created_at: string
+  source: 'cloudflare' | 'local' | 'unknown'
   readonly: boolean
   readonly_reason: string
-  version: number
+  version: number | null
   config_hash: string
   base_snapshot_id: string
   is_empty_config: boolean
@@ -139,12 +146,16 @@ export type Diff = {
   unified_json_diff: string
 }
 export type Conflict = {
+  base_config_hash: string
+  remote_config_hash: string
+  latest_config_state?: Config
   base_version: number
   remote_version: number
   remote_drift_diff: Diff | null
   proposed_vs_remote_diff?: Diff
 }
 export type Preview = Conflict & {
+  proposed_config_hash: string
   remote_config_redacted?: { ingress?: object[] }
   proposed_config_redacted?: { ingress?: object[] }
   conflict: boolean
@@ -152,6 +163,9 @@ export type Preview = Conflict & {
   warnings: string[]
 }
 export type Backup = {
+  account_id: string
+  tunnel_id: string
+  config_hash: string
   id: number
   remote_version: number
   summary: string
@@ -162,6 +176,8 @@ export type Backup = {
 }
 export type BackupPreview = {
   backup: Backup
+  backup_config_redacted: object
+  current_config_redacted: object
   current_version: number
   current_config_hash: string
   diff: Diff
@@ -175,6 +191,7 @@ export type DNSRecord = {
   ttl: number
 }
 export type DNSResult = {
+  normalized_hostname: string
   hostname: string
   zone_id: string
   zone_name: string
@@ -199,6 +216,7 @@ export type LogEntry = {
   message: string
 }
 export type Probe = {
+  probe_location: 'container'
   note: string
   results: {
     hostname: string

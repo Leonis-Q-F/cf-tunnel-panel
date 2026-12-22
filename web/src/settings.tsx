@@ -184,7 +184,7 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
                 面板版本: info.version,
                 操作系统: info.os + '/' + info.arch,
                 'Go 版本': info.go_version,
-                cloudflared: info.cloudflared_version || '不可用',
+                cloudflared: info.cloudflared_version || (info.cloudflared_available ? '可用，版本未知' : '不可用'),
                 数据目录: info.data_dir,
                 已配置连接器: info.total_configured_runners,
                 'API 地址': info.cloudflare_api_base_url,

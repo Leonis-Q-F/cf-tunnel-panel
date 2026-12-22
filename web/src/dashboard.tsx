@@ -299,7 +299,7 @@ export function Dashboard({
               {!info
                 ? '—'
                 : info.cloudflared_available
-                  ? info.cloudflared_version
+                  ? info.cloudflared_version || 'cloudflared 可用，版本未知'
                   : 'cloudflared 未就绪'}
             </p>
           </Panel>

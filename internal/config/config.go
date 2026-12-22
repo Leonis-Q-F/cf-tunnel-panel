@@ -31,9 +31,11 @@ func env(k, d string) string {
 	return d
 }
 
+func ListenAddr() string { return env("PANEL_LISTEN_ADDR", ":8080") }
+
 func Load() (Config, error) {
 	c := Config{
-		ListenAddr:           env("PANEL_LISTEN_ADDR", ":8080"),
+		ListenAddr:           ListenAddr(),
 		DataDir:              env("PANEL_DATA_DIR", env("DATA_DIR", "/data")),
 		CloudflareAPIBaseURL: env("PANEL_CF_API_BASE_URL", "https://api.cloudflare.com/client/v4"),
 		CloudflaredBinary:    env("PANEL_CLOUDFLARED_BINARY", "cloudflared"),

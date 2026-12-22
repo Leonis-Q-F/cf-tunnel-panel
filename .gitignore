@@ -1,0 +1,19 @@
+# Binaries & build outputs
+/bin/
+/dist/
+/cf-tunnel-panel
+/web/dist/
+/web/node_modules/
+*.db
+*.db-shm
+*.db-wal
+master.key
+
+# Local data & scratch
+/data/
+/.env
+/.env.local
+/coverage.out
+/.DS_Store
+/test-results/
+/playwright-report/

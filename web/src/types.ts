@@ -227,6 +227,7 @@ export type Probe = {
   probe_location: 'container'
   note: string
   results: {
+    is_catch_all?: boolean
     hostname: string
     path: string
     service: string

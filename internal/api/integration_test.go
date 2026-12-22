@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -569,4 +570,116 @@ func TestCreationAndConnectionWarnings(t *testing.T) {
 	equal(t, summary["connections_unknown"], true)
 	equal(t, summary["connections_warning"], "连接器状态未知（权限不足）")
 	p.call("DELETE", tunnel, nil, 403)
+}
+
+func TestTrustedProxyChain(t *testing.T) {
+	p := newPanel(t, true)
+	p.c.TrustProxy = true
+	p.restart()
+	for i := range 10 {
+		data := cf.JSON(M{"username": p.c.AdminUser, "password": p.c.AdminPassword})
+		req, e := http.NewRequest("POST", p.base+"/auth/login", bytes.NewReader(data))
+		check(t, e)
+		req.Header.Set("X-CF-Panel-Request", "1")
+		req.Header.Set("Origin", strings.Replace(p.url, "http:", "https:", 1))
+		req.Header.Add("X-Forwarded-Proto", "http")
+		req.Header.Add("X-Forwarded-Proto", "http, HTTPS")
+		req.Header.Add("X-Forwarded-For", fmt.Sprintf("192.0.2.%d", i))
+		ip := "203.0.113.1"
+		if i == 9 {
+			ip = "203.0.113.2"
+		}
+		req.Header.Add("X-Forwarded-For", "198.51.100.1, "+ip+", malformed")
+		res, e := p.client.Do(req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		check(t, res.Body.Close())
+		if i == 8 {
+			equal(t, res.StatusCode, 429)
+			continue
+		}
+		equal(t, res.StatusCode, 200)
+		equal(t, res.Cookies()[0].Secure, true)
+	}
+}
+
+func TestTopLevelVerificationAndInitialJump(t *testing.T) {
+	for _, key := range []string{"normalize-write", "drop-top"} {
+		t.Run(key, func(t *testing.T) {
+			p := newPanel(t, true)
+			p.call("PUT", profiles+"/"+p.id, M{"api_token": key}, 200)
+			path := tunnel + "/config"
+			state := p.call("GET", path, nil, 200)
+			result := p.call("PUT", path, mutation(state, M{"kind": "delete_rule", "index": 1}), 502)
+			if !strings.Contains(cf.Str(cf.Obj(result["error"]), "message"), "顶层") {
+				t.Fatal("未说明顶层配置差异")
+			}
+			equal(t, len(cf.Array(p.call("GET", tunnel+"/backups", nil, 200)["items"])), 1)
+		})
+	}
+	p := newPanel(t, true)
+	p.call("PUT", profiles+"/"+p.id, M{"api_token": "normalize-write"}, 200)
+	created := p.call("POST", tunnels, M{"name": "fresh"}, 201)
+	path := tunnels + "/" + cf.Str(cf.Obj(created["tunnel"]), "id") + "/config"
+	state := p.call("GET", path, nil, 200)
+	equal(t, state["version"], nil)
+	saved := p.call("PUT", path, mutation(state, M{"kind": "initialize_empty"}), 200)
+	for _, data := range []any{saved["warnings"], p.call("GET", "/audit", nil, 200)} {
+		if !bytes.Contains(cf.JSON(data), []byte("远端版本号跳跃")) {
+			t.Fatal("初始化版本跳跃缺少审计或告警")
+		}
+	}
+}
+
+func TestLegacyVolumeMigration(t *testing.T) {
+	p := newPanel(t, true)
+	secret := strings.Repeat("a", 32)
+	p.call("POST", profiles, M{"name": "second", "api_token": secret}, 201)
+	p.call("POST", profiles, M{"name": "third", "api_token": "other"}, 201)
+	url := tunnel + "/config"
+	first := p.call("GET", url, nil, 200)
+	p.call("PUT", url, mutation(first, M{"kind": "delete_rule", "index": 1}), 200)
+	p.close()
+	db, e := sql.Open("sqlite", filepath.Join(p.c.DataDir, "panel.db"))
+	check(t, e)
+	defer func() { _ = db.Close() }()
+	var schema string
+	check(t, db.QueryRow("SELECT sql FROM sqlite_schema WHERE name='config_backups'").Scan(&schema))
+	_, e = db.Exec(
+		"ALTER TABLE config_backups RENAME TO prior;" + strings.Replace(
+			schema,
+			" AUTOINCREMENT",
+			"",
+			1,
+		) + ";INSERT INTO config_backups SELECT * FROM prior;DROP TABLE prior;",
+	)
+	check(t, e)
+	_, e = db.Exec(
+		"UPDATE cf_credentials SET default_account_id=CASE WHEN name='third' THEN 'mistyped-token' ELSE ? END",
+		secret,
+	)
+	check(t, e)
+	p.restart()
+	for _, item := range cf.Array(p.call("GET", profiles, nil, 200)["items"]) {
+		equal(t, cf.Obj(item)["default_account_id"], "")
+	}
+	equal(t, p.call("GET", "/cloudflare/accounts", nil, 200)["fallback_account_id"], "")
+	var count int
+	check(t, db.QueryRow("SELECT count(*) FROM cf_credentials WHERE default_account_id<>''").Scan(&count))
+	equal(t, count, 0)
+	bpath := tunnel + "/backups/1/preview"
+	preview := p.call("POST", bpath, nil, 200)
+	equal(t, cf.Obj(preview["backup"])["config_hash"], first["config_hash"])
+	_, e = db.Exec("DELETE FROM config_backups")
+	check(t, e)
+	state := p.call("GET", url, nil, 200)
+	p.external(false)
+	p.call("PUT", url, mutation(state, M{"kind": "delete_rule", "index": 0}), 409)
+	check(t, db.QueryRow("SELECT seq FROM sqlite_sequence WHERE name='config_backups'").Scan(&count))
+	equal(t, count, 1)
+	state = p.call("GET", url, nil, 200)
+	saved := p.call("PUT", url, mutation(state, M{"kind": "delete_rule", "index": 0}), 200)
+	equal(t, saved["backup_id"], 2)
+	p.call("POST", bpath, nil, 404)
 }

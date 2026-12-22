@@ -120,7 +120,14 @@ func (r *Redactor) Add(values ...string) {
 	}
 }
 
-const MaxLine = 16384
+const (
+	MaxLine       = 16384
+	secretPattern = `(?i)(?:secret|passw(?:or)?d|token|cookie|api.?key|private.?key|access.?key|auth|credential|session)`
+)
+
+var sensitiveKey = regexp.MustCompile(secretPattern)
+
+func SensitiveKey(k string) bool { return sensitiveKey.MatchString(k) }
 
 var (
 	tokens = regexp.MustCompile(
@@ -129,7 +136,7 @@ var (
 	encoded        = regexp.MustCompile(`\beyJ[A-Za-z0-9_/+-]{12,}={0,2}`)
 	payload        = regexp.MustCompile(`(?i)updated to new configuration|["']ingress["']\s*:\s*\[`)
 	sensitiveValue = regexp.MustCompile(
-		`(?i)["'](?:secret|password|passwd|token|api_?key|private_?key|authorization|access_?key|client_?secret)["']\s*:\s*`,
+		`(?:["'][^"']*` + secretPattern + `[^"']*["']|[\w.-]*` + secretPattern + `[\w.-]*)\s*[:=]`,
 	)
 	userinfo = regexp.MustCompile(`(://)[^/\s"']+@`)
 )

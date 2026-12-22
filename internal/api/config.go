@@ -245,23 +245,11 @@ func (s *Server) mutate(q *request) (any, error) {
 	}
 	ctx := q.Context()
 	diff := cf.Diff(base, next, s.red)
-	var id int64
 	var payload json.RawMessage
 	if !preview {
 		payload = cf.JSON(M{"config": next.Data})
-		id, e = s.backup(k, base, q.user, summary, source)
-		if e != nil {
-			return nil, e
-		}
 	}
 	live, e := c.Config(ctx, k)
-	liveHash := live.Hash()
-	conflict := e == nil && (!sameVersion(version, live.Version) || hash != liveHash)
-	if !preview && (e != nil || !live.Writable() || conflict) {
-		if _, err := s.db.Exec("DELETE FROM config_backups WHERE id=?", id); err != nil {
-			return nil, err
-		}
-	}
 	if e != nil {
 		return nil, e
 	}
@@ -269,6 +257,8 @@ func (s *Server) mutate(q *request) (any, error) {
 		return nil, cf.Readonly()
 	}
 
+	liveHash := live.Hash()
+	conflict := !sameVersion(version, live.Version) || hash != liveHash
 	details := M{
 		"base_version":       version,
 		"remote_version":     live.Version,
@@ -308,6 +298,10 @@ func (s *Server) mutate(q *request) (any, error) {
 		details["remote_config_redacted"] = cf.Safe(s.red, live.Data)
 		return details, nil
 	}
+	id, e := s.backup(k, live, q.user, summary, source)
+	if e != nil {
+		return nil, e
+	}
 	if e = c.Do(ctx, "PUT", k.Path()+"/configurations", payload, nil); e != nil {
 		return nil, e
 	}
@@ -318,15 +312,24 @@ func (s *Server) mutate(q *request) (any, error) {
 	if !saved.Writable() || !next.SameRules(saved) {
 		return nil, cf.Upstream("写入后的配置与预期不符，请重新加载")
 	}
+	if !next.RetainsTopLevel(saved) {
+		return nil, cf.Upstream("写入后远端丢失或改写了原有顶层配置，请核对远端与备份")
+	}
 	state, e := s.state(k, saved)
 	if e != nil {
 		return nil, e
 	}
 	warnings := []string{}
-	if version != nil && saved.Version != nil && *saved.Version > *version+1 {
+	previous := 0
+	from := "未初始化"
+	if version != nil {
+		previous = *version
+		from = fmt.Sprintf("v%d", previous)
+	}
+	if saved.Version != nil && *saved.Version > previous+1 {
 		warnings = append(
 			warnings,
-			fmt.Sprintf("远端版本号跳跃（v%d -> v%d），提交间隙可能存在外部并发写入，可通过备份快照核对与回滚", *version, *saved.Version),
+			fmt.Sprintf("远端版本号跳跃（%s -> v%d），提交间隙可能存在外部并发写入，可通过备份快照核对与回滚", from, *saved.Version),
 		)
 	}
 	result := M{"new_config_state": state, "diff": diff, "warnings": warnings}

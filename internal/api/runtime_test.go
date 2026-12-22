@@ -33,6 +33,9 @@ echo "TUNNEL_TOKEN=$TUNNEL_TOKEN Bearer hidden-key --token arg-token fake-api-se
 echo 'Updated to new configuration {"ingress":[{"secret":"private-config-value","service":"https://admin:topsecret@10.0.0.1"}]}'
 echo '{"client_secret":"child-secret"}'
 echo 'https://admin:topsecret@10.0.0.1'
+echo '{"access_token":"private-config-value"}'
+echo '{"cookie":"private-config-value"}'
+echo 'refresh_token=private-config-value set_cookie=child-secret'
 echo "ready"
 exec sleep 45
 `
@@ -180,6 +183,22 @@ func TestOriginProbes(t *testing.T) {
 	}
 	all := p.call("POST", tunnel+"/probe", M{"probe_all_rules": true}, 200)
 	equal(t, len(cf.Array(all["results"])), 2)
+	for _, service := range []string{"hello_world", tlsServer.URL} {
+		state := p.call("GET", tunnel+"/config", nil, 200)
+		op := M{
+			"kind":      "update_catch_all",
+			"catch_all": M{"service": service, "origin_request_patch": M{"no_tls_verify": true}},
+		}
+		p.call("PUT", tunnel+"/config", mutation(state, op), 200)
+		results := cf.Array(p.call("POST", tunnel+"/probe", M{"probe_all_rules": true}, 200)["results"])
+		if service == "hello_world" {
+			equal(t, len(results), 2)
+			continue
+		}
+		equal(t, len(results), 3)
+		equal(t, cf.Obj(results[2])["is_catch_all"], true)
+		equal(t, cf.Obj(results[2])["status_code"], 204)
+	}
 	equal(t, probe("hello_world", nil)["reachable"], true)
 	equal(t, probe("http_status:404", nil)["status_code"], 404)
 	for _, host := range []string{"169.254.10.1", "100.100.100.200", "[fe80::1]", "[febf::ff]", "169.254.169.254", "169.254.170.2", "[fd00:ec2::254]", "[::ffff:169.254.169.254]"} {
@@ -196,7 +215,12 @@ func TestDeletePreservesProcessOnFailure(t *testing.T) {
 	equal(t, code(p.call("DELETE", tunnel, nil, 409)), "REMOTE_CONNECTOR_ACTIVE")
 	equal(t, p.call("GET", tunnel, nil, 200)["runner"], started["runner"])
 	p.call("PUT", profiles+"/"+p.id, M{"api_token": "deny-delete"}, 200)
-	p.call("DELETE", tunnel+"?cleanup_connections=true", nil, 502)
+	response := p.call("DELETE", tunnel+"?cleanup_connections=true", nil, 502)
+	problem := cf.Obj(response["error"])
+	equal(t, cf.Obj(problem["details"])["connections_cleaned"], true)
+	if !strings.Contains(cf.Str(problem, "message"), "远端连接已清理") {
+		t.Fatal("未提示远端连接清理成功")
+	}
 	equal(t, p.call("GET", tunnel, nil, 200)["runner"], started["runner"])
 	p.call("PUT", profiles+"/"+p.id, M{"api_token": token}, 200)
 	equal(t, p.call("DELETE", tunnel, nil, 200)["stopped_local_runner"], true)
@@ -212,6 +236,7 @@ func TestProfileBindingAndBootSequence(t *testing.T) {
 	script := "#!/bin/sh\necho started\nif [ ! -f " + marker + " ];then touch " + marker + ";exit 1;fi\nexec sleep 40\n"
 	check(t, os.WriteFile(p.c.CloudflaredBinary, []byte(script), 0o700))
 	p.call("PUT", path, M{"mode": "manage_and_run", "fetch_token_from_cf": true, "auto_start": true}, 200)
+	other := p.call("POST", profiles, M{"name": "other", "api_token": "no-connections", "set_active": true}, 201)
 	p.close()
 	db, e := sql.Open("sqlite", filepath.Join(p.c.DataDir, "panel.db"))
 	check(t, e)
@@ -238,7 +263,12 @@ func TestProfileBindingAndBootSequence(t *testing.T) {
 	}
 	p.restart()
 	first := wait(1)
-	other := p.call("POST", profiles, M{"name": "other", "api_token": "no-connections", "set_active": true}, 201)
+	db, e = sql.Open("sqlite", filepath.Join(p.c.DataDir, "panel.db"))
+	check(t, e)
+	var bound string
+	check(t, db.QueryRow("SELECT profile_id FROM tunnel_runners").Scan(&bound))
+	check(t, db.Close())
+	equal(t, bound, p.id)
 	equal(t, wait(2), first)
 	p.restart()
 	second := wait(1)

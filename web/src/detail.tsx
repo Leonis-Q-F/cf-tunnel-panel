@@ -280,8 +280,7 @@ function Probes({
                   <div className="row">
                     <Tag tone={r.reachable ? 'good' : 'warn'}>{r.reachable ? '正常' : '异常'}</Tag>
                     <code>
-                      {r.hostname}
-                      {r.path} → {r.service}
+                      {r.is_catch_all ? '兜底规则' : r.hostname + r.path} → {r.service}
                     </code>
                   </div>
                   <p>

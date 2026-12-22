@@ -305,6 +305,15 @@ func (r *Runner) Delete(ctx context.Context, c *cf.Client, cleanup bool) (cf.M, 
 		}
 	}
 	if e := c.Do(ctx, "DELETE", r.key.Path(), nil, nil); e != nil {
+		var problem *cf.Error
+		if cleanup && errors.As(e, &problem) {
+			return nil, &cf.Error{
+				Status:  problem.Status,
+				Code:    problem.Code,
+				Message: "远端连接已清理，但删除隧道失败：" + problem.Message,
+				Details: cf.M{"connections_cleaned": true},
+			}
+		}
 		return nil, e
 	}
 	running := r.cmd != nil
@@ -365,26 +374,72 @@ func (r *Runner) start(ctx context.Context, force, automatic bool) error {
 	return e
 }
 
+func (r *Runner) candidates(automatic bool) ([]store.Profile, error) {
+	all, e := r.m.db.Profiles()
+	if e != nil {
+		return nil, e
+	}
+	var ordered []store.Profile
+	for _, p := range all {
+		if automatic && r.profile == p.ID {
+			return []store.Profile{p}, nil
+		}
+		if p.Active {
+			ordered = append(ordered, p)
+		}
+	}
+	if automatic && r.profile == "" {
+		for _, p := range all {
+			if !p.Active {
+				ordered = append(ordered, p)
+			}
+		}
+	}
+	return ordered, nil
+}
+
+func (r *Runner) checkConnections(ctx context.Context, automatic bool) ([]cf.M, error) {
+	candidates, e := r.candidates(automatic)
+	if e != nil {
+		return nil, e
+	}
+	last := cf.Invalid("请先配置 API 凭据")
+	for _, p := range candidates {
+		if e = ctx.Err(); e != nil {
+			return nil, e
+		}
+		c := cf.New(r.m.cfg.CloudflareAPIBaseURL, p.Token, r.m.red)
+		if e = c.Remote(ctx, r.key); e != nil {
+			last = e
+			continue
+		}
+		conns, e := c.Connections(ctx, r.key)
+		if e != nil {
+			last = e
+			continue
+		}
+		if r.profile != p.ID {
+			if _, e = r.m.db.ExecContext(
+				ctx,
+				"UPDATE tunnel_runners SET profile_id=? WHERE account_id=? AND tunnel_id=?",
+				p.ID,
+				r.key.Account,
+				r.key.Tunnel,
+			); e != nil {
+				return nil, e
+			}
+			r.profile = p.ID
+		}
+		return conns, nil
+	}
+	return nil, last
+}
+
 func (r *Runner) launch(ctx context.Context, force, automatic bool) error {
 	if e := validate(r.key, r.token); e != nil {
 		return e
 	}
-	id := ""
-	if automatic {
-		id = r.profile
-	}
-	p, e := r.m.db.Profile(id)
-	if id != "" && errors.Is(e, sql.ErrNoRows) {
-		p, e = r.m.db.Profile("")
-	}
-	if e != nil {
-		return cf.Invalid("请先配置 API 凭据")
-	}
-	c := cf.New(r.m.cfg.CloudflareAPIBaseURL, p.Token, r.m.red)
-	if e = c.Remote(ctx, r.key); e != nil {
-		return e
-	}
-	conns, e := c.Connections(ctx, r.key)
+	conns, e := r.checkConnections(ctx, automatic)
 	if e != nil {
 		return e
 	}
@@ -399,17 +454,6 @@ func (r *Runner) launch(ctx context.Context, force, automatic bool) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if r.profile != p.ID {
-		if _, e = r.m.db.Exec(
-			"UPDATE tunnel_runners SET profile_id=? WHERE account_id=? AND tunnel_id=?",
-			p.ID,
-			r.key.Account,
-			r.key.Tunnel,
-		); e != nil {
-			return e
-		}
-		r.profile = p.ID
 	}
 	cmd := exec.Command(r.m.cfg.CloudflaredBinary, "tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:0", "run")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

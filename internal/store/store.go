@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	cf "cf-tunnel-panel/internal/cloudflare"
 	"cf-tunnel-panel/internal/crypto"
 
 	_ "modernc.org/sqlite"
@@ -19,18 +20,21 @@ type DB struct {
 	crypto.Vault
 }
 
-const schema = `
+const (
+	backupTable = `CREATE TABLE IF NOT EXISTS config_backups(id INTEGER PRIMARY KEY AUTOINCREMENT,account_id TEXT,tunnel_id TEXT,remote_version INTEGER,config_hash TEXT,summary TEXT,source TEXT,actor TEXT,rule_count INTEGER,created_at TEXT,config_json TEXT);`
+	schema      = `
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_users(id INTEGER PRIMARY KEY CHECK(id=1),username TEXT NOT NULL,password_hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,user_id INTEGER REFERENCES admin_users(id),expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cf_credentials(id TEXT PRIMARY KEY,name TEXT,api_token TEXT,default_account_id TEXT,is_active INTEGER,created_at TEXT,updated_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON cf_credentials(is_active) WHERE is_active=1;
 CREATE TABLE IF NOT EXISTS tunnel_runners(account_id TEXT,tunnel_id TEXT,mode TEXT,auto_start INTEGER,allow_duplicate INTEGER,token_source TEXT,tunnel_token TEXT,profile_id TEXT NOT NULL DEFAULT '',PRIMARY KEY(account_id,tunnel_id));
-CREATE TABLE IF NOT EXISTS config_backups(id INTEGER PRIMARY KEY,account_id TEXT,tunnel_id TEXT,remote_version INTEGER,config_hash TEXT,summary TEXT,source TEXT,actor TEXT,rule_count INTEGER,created_at TEXT,config_json TEXT);
+` + backupTable + `
 CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,user_id INTEGER REFERENCES admin_users(id),account_id TEXT,tunnel_id TEXT,version INTEGER,hash TEXT,config_json TEXT,expires INTEGER);
 CREATE INDEX IF NOT EXISTS snap_lookup ON snapshots(user_id,account_id,tunnel_id,version,hash);
 CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY,actor TEXT,action TEXT,resource_type TEXT,resource_id TEXT,detail TEXT,created_at TEXT);
 `
+)
 
 func Now() string { return time.Now().UTC().Format(time.RFC3339) }
 func Open(dir, key string) (*DB, error) {
@@ -85,6 +89,18 @@ func (d *DB) init(dir, key string) error {
 		if _, e := tx.Exec(schema); e != nil {
 			return e
 		}
+		var auto bool
+		if e := tx.QueryRow("SELECT instr(upper(sql),'AUTOINCREMENT')>0 FROM sqlite_schema WHERE name='config_backups'").
+			Scan(&auto); e != nil {
+			return e
+		}
+		if !auto {
+			if _, e := tx.Exec(
+				"ALTER TABLE config_backups RENAME TO old_backups;" + backupTable + "INSERT INTO config_backups SELECT * FROM old_backups;DROP TABLE old_backups;",
+			); e != nil {
+				return e
+			}
+		}
 		var bound bool
 		if e := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('tunnel_runners') WHERE name='profile_id')").
 			Scan(&bound); e != nil {
@@ -114,6 +130,9 @@ func (d *DB) init(dir, key string) error {
 		if e != nil || s != "panel" {
 			return errors.New("主密钥与数据库不匹配")
 		}
+		if e = d.cleanAccounts(tx); e != nil {
+			return e
+		}
 		_, e = tx.Exec(
 			"DELETE FROM sessions WHERE expires<=unixepoch(); DELETE FROM snapshots WHERE expires<=unixepoch()",
 		)
@@ -133,7 +152,11 @@ func (d *DB) Tx(fn func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
-func List[T any](d *DB, scan func(*sql.Rows, *T) error, q string, args ...any) ([]T, error) {
+type queryer interface {
+	Query(string, ...any) (*sql.Rows, error)
+}
+
+func List[T any](d queryer, scan func(*sql.Rows, *T) error, q string, args ...any) ([]T, error) {
 	rows, e := d.Query(q, args...)
 	if e != nil {
 		return nil, e
@@ -156,14 +179,38 @@ type Profile struct {
 }
 
 func (d *DB) Profiles() ([]Profile, error) {
-	return List(d, func(r *sql.Rows, p *Profile) error {
+	return d.profiles(d)
+}
+
+func (d *DB) cleanAccounts(tx *sql.Tx) error {
+	all, e := d.profiles(tx)
+	if e != nil {
+		return e
+	}
+	tokens := make(map[string]bool, len(all))
+	for _, p := range all {
+		tokens[p.Token] = true
+	}
+	for _, p := range all {
+		if p.Account == "" || cf.ValidAccount(p.Account) && !tokens[p.Account] {
+			continue
+		}
+		if _, e := tx.Exec("UPDATE cf_credentials SET default_account_id='' WHERE id=?", p.ID); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func (d *DB) profiles(q queryer) ([]Profile, error) {
+	return List(q, func(r *sql.Rows, p *Profile) error {
 		if e := r.Scan(&p.ID, &p.Name, &p.Token, &p.Account, &p.Active, &p.Created, &p.Updated); e != nil {
 			return e
 		}
 		val, e := d.Read("profile/"+p.ID, p.Token)
 		p.Token = val
 		return e
-	}, "SELECT * FROM cf_credentials ORDER BY rowid")
+	}, "SELECT id,name,api_token,coalesce(default_account_id,''),is_active,created_at,updated_at FROM cf_credentials ORDER BY rowid")
 }
 
 func (d *DB) Profile(id string) (Profile, error) {
@@ -181,6 +228,12 @@ func (d *DB) Profile(id string) (Profile, error) {
 
 func (d *DB) Save(p Profile) error {
 	return d.Tx(func(tx *sql.Tx) error {
+		if _, e := tx.Exec(
+			"UPDATE cf_credentials SET default_account_id='' WHERE default_account_id=?",
+			p.Token,
+		); e != nil {
+			return e
+		}
 		if p.Active {
 			if _, e := tx.Exec("UPDATE cf_credentials SET is_active=0"); e != nil {
 				return e

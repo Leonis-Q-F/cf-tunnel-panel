@@ -82,9 +82,6 @@ function Logs({ path, onStatus }: { path: string; onStatus: (r: Runner) => void 
   const view = useRef<HTMLDivElement>(null)
   useEffect(() => {
     let active = true
-    const source = new EventSource(prefix + path + '/stream', {
-      withCredentials: true,
-    })
     let generation = 0
     let boot = ''
     const merge = (id: string, items: LogEntry[]) => {
@@ -95,18 +92,23 @@ function Logs({ path, onStatus }: { path: string; onStatus: (r: Runner) => void 
           .slice(-1000)
       })
     }
-    source.onopen = () => {
-      connect('已连接')
+    const history = () => {
       const current = ++generation
-      boot = ''
       void api<Items<LogEntry> & { boot_id: string }>(path + '?limit=1000', 'GET')
         .then((data) => {
           if (active && current === generation && (!boot || data.boot_id === boot))
             merge(data.boot_id, data.items)
         })
         .catch(() => {
-          if (active) toast.error('无法读取历史日志')
+          if (active && current === generation) toast.error('无法读取历史日志')
         })
+    }
+    history()
+    const source = new EventSource(prefix + path + '/stream', { withCredentials: true })
+    source.onopen = () => {
+      connect('已连接')
+      boot = ''
+      history()
     }
     source.onerror = () => {
       connect(source.readyState === EventSource.CLOSED ? '已断开' : '重连中')
@@ -311,7 +313,7 @@ export function Local({
         </form>
       </Panel>
       <Remote data={data} />
-      <Logs path={path + '/logs'} onStatus={onStatus} />
+      <Logs key={path} path={path + '/logs'} onStatus={onStatus} />
       {clear && (
         <Modal title="清除 Tunnel Token" busy={busy} close={() => confirm(false)}>
           <p>清除后需要重新配置令牌才能启动连接器。</p>

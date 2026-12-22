@@ -75,6 +75,19 @@ func (p RulePatch) apply(m M, last bool) error {
 	return nil
 }
 
+func (c Config) RetainsTopLevel(saved Config) bool {
+	for k, v := range c.Data {
+		if k == "ingress" {
+			continue
+		}
+		x, exists := saved.Data[k]
+		if !exists || string(JSON(x)) != string(JSON(v)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c Config) SameRules(other Config) bool {
 	if len(c.Rules()) != len(other.Rules()) {
 		return false

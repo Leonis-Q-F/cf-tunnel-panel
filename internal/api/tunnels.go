@@ -172,8 +172,13 @@ func (s *Server) probe(q *request) (any, error) {
 		}
 		rules = []M{}
 		ingress := cfg.Rules()
-		for _, v := range ingress[:max(0, len(ingress)-1)] {
+		for i, v := range ingress {
 			m := cf.Obj(v)
+			service := cf.Str(m, "service")
+			if i == len(ingress)-1 && (service == "hello_world" || strings.HasPrefix(service, "http_status:")) {
+				continue
+			}
+			m["is_catch_all"] = i == len(ingress)-1
 			m["origin_request"] = cf.Origin(cf.Obj(m["originRequest"]))
 			rules = append(rules, m)
 		}
@@ -182,7 +187,11 @@ func (s *Server) probe(q *request) (any, error) {
 	}
 	results := []any{}
 	for _, v := range rules {
-		results = append(results, cf.Safe(s.red, probe.Run(q.Context(), s.cfg, v)))
+		result := probe.Run(q.Context(), s.cfg, v)
+		if v["is_catch_all"] == true {
+			result["is_catch_all"] = true
+		}
+		results = append(results, cf.Safe(s.red, result))
 	}
 	return M{"probe_location": "container", "note": "探测在面板运行环境中执行，localhost/127.0.0.1 指向容器自身。", "results": results}, nil
 }

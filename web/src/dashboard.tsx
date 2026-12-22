@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Activity, Box, ChevronRight, KeyRound, Plus, RefreshCw, Server, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, encode, refresh, useAction, useGet } from './api'
+import { api, ApiError, encode, refresh, useAction, useGet } from './api'
 import {
   Blank,
   Btn,
@@ -106,7 +106,18 @@ function DeleteTunnel({ tunnel, base, close }: { tunnel: Tunnel; base: string; c
         disabled={busy}
         onClick={() =>
           void run(async () => {
-            await api(base + '/' + encode(tunnel.id) + '?cleanup_connections=' + cleanup, 'DELETE')
+            try {
+              await api(base + '/' + encode(tunnel.id) + '?cleanup_connections=' + cleanup, 'DELETE')
+            } catch (error) {
+              if (
+                error instanceof ApiError &&
+                (error.details as { connections_cleaned?: boolean } | null)?.connections_cleaned === true
+              ) {
+                close()
+                void refresh()
+              }
+              throw error
+            }
             close()
             void refresh()
             toast.success('已删除隧道')

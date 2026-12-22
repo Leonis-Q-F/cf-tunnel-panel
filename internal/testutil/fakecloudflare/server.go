@@ -331,6 +331,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "PUT" {
 			t.Version++
 			t.Config = cf.Obj(body["config"])
+			if token == "drop-top" {
+				delete(t.Config, "future")
+			}
 			if token == "normalize-write" {
 				t.Config["warp-routing"] = M{"enabled": false}
 				t.Version++

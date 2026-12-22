@@ -67,12 +67,7 @@ func value(d *json.Decoder, depth int) (any, error) {
 	return t, nil
 }
 
-var (
-	sensitive = regexp.MustCompile(
-		`(?i)password|passwd|access.?key|secret|token|authorization|credential|private.?key|api.?key|cookie`,
-	)
-	userinfo = regexp.MustCompile(`(://)[^/@\s]+@`)
-)
+var userinfo = regexp.MustCompile(`(://)[^/@\s]+@`)
 
 func Safe(r *crypto.Redactor, v any) any {
 	switch x := v.(type) {
@@ -80,7 +75,7 @@ func Safe(r *crypto.Redactor, v any) any {
 		out := M{}
 		for k, a := range x {
 			key := r.Clean(k)
-			if sensitive.MatchString(k) {
+			if crypto.SensitiveKey(k) {
 				out[key] = "[REDACTED]"
 				continue
 			}

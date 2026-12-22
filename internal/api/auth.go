@@ -26,14 +26,25 @@ type attempt struct {
 }
 
 func (s *Server) secure(q *request) bool {
-	return q.TLS != nil || s.cfg.TrustProxy && q.Header.Get("X-Forwarded-Proto") == "https"
+	if q.TLS != nil {
+		return true
+	}
+	if !s.cfg.TrustProxy {
+		return false
+	}
+	chain := strings.Join(q.Header.Values("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(chain[strings.LastIndexByte(chain, ',')+1:]), "https")
 }
 
 func (s *Server) limited(q *request) bool {
 	ip, _, _ := net.SplitHostPort(q.RemoteAddr)
 	if s.cfg.TrustProxy {
-		if v := net.ParseIP(strings.TrimSpace(lastIP(q.Header.Get("X-Forwarded-For")))); v != nil {
-			ip = v.String()
+		chain := strings.Split(strings.Join(q.Header.Values("X-Forwarded-For"), ","), ",")
+		for i := len(chain) - 1; i >= 0; i-- {
+			if v := net.ParseIP(strings.TrimSpace(chain[i])); v != nil {
+				ip = v.String()
+				break
+			}
 		}
 	}
 	s.rateMu.Lock()
@@ -52,7 +63,7 @@ func (s *Server) limited(q *request) bool {
 	s.limits[ip] = a
 	return a.count > 8
 }
-func lastIP(v string) string { return v[strings.LastIndex(v, ",")+1:] }
+
 func (s *Server) initialized() (bool, error) {
 	var ok bool
 	e := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM admin_users)").Scan(&ok)

@@ -224,11 +224,8 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
                 disabled={busy}
                 onSelect={() =>
                   void run(async () => {
-                    try {
-                      await api('/auth/logout', 'POST', {})
-                    } finally {
-                      clearSession()
-                    }
+                    await api('/auth/logout', 'POST', {})
+                    clearSession()
                   })
                 }
               >

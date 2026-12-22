@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -138,8 +139,7 @@ var (
 	sensitiveValue = regexp.MustCompile(
 		`(?:["'][^"']*` + secretPattern + `[^"']*["']|[\w.-]*` + secretPattern + `[\w.-]*)\s*[:=]`,
 	)
-	userinfo        = regexp.MustCompile(`://[^/\s"]+@`)
-	quotedSeparator = regexp.MustCompile(`'[,;|:]+'`)
+	urlScheme = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://`)
 )
 
 func (r *Redactor) Known(value string) bool {
@@ -161,16 +161,44 @@ func maskEncoded(s string) string {
 	return s
 }
 
-func maskUserinfo(s string) string {
-	end := len(s)
-	if sep := quotedSeparator.FindStringIndex(s); sep != nil {
-		end = sep[0]
+func userinfoEnd(authority string, quote rune) int {
+	at := -1
+	for i, c := range authority {
+		if c == '/' || c == '?' || c == '#' || unicode.IsSpace(c) {
+			break
+		}
+		if quote != 0 && c == quote || quote == 0 && (c == '"' || c == '<' || c == '>') {
+			break
+		}
+		if c == '@' {
+			at = i
+		}
 	}
-	at := strings.LastIndexByte(s[:end], '@')
-	if at < 0 {
+	return at
+}
+
+func maskUserinfo(s string) string {
+	var out strings.Builder
+	last := 0
+	for _, scheme := range urlScheme.FindAllStringIndex(s, -1) {
+		var quote rune
+		if i := scheme[0]; i > 0 && (s[i-1] == '\'' || s[i-1] == '"') {
+			quote = rune(s[i-1])
+		}
+		start := scheme[1]
+		at := userinfoEnd(s[start:], quote)
+		if at < 0 {
+			continue
+		}
+		out.WriteString(s[last:start])
+		out.WriteString("[REDACTED]")
+		last = start + at
+	}
+	if last == 0 {
 		return s
 	}
-	return "://[REDACTED]" + s[at:]
+	out.WriteString(s[last:])
+	return out.String()
 }
 
 func (r *Redactor) Log(line string) string {
@@ -193,7 +221,7 @@ func (r *Redactor) Clean(s string) string {
 	for key := range r.secrets {
 		s = strings.ReplaceAll(s, key, "[REDACTED]")
 	}
-	s = userinfo.ReplaceAllStringFunc(s, maskUserinfo)
+	s = maskUserinfo(s)
 	s = tokens.ReplaceAllString(s, "[REDACTED]")
 	return encoded.ReplaceAllStringFunc(s, maskEncoded)
 }

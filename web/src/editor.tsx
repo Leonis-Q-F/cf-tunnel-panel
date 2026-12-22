@@ -3,7 +3,7 @@ import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { api, refresh, useAction } from './api'
 import { Btn, Choice, Json, Notice, Tag, TextField, rawValue, value } from './shared'
-import { ConflictView, DiffView, Fields, conflictOf } from './changes'
+import { ConflictView, DiffView, Fields, conflictOf, handleWriteError } from './changes'
 import { OriginFields, originPatch } from './origin'
 import type { Config, Conflict, Operation, Preview, Rule, Zone } from './types'
 
@@ -388,7 +388,7 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                   close()
                   void refresh()
                 } catch (err) {
-                  block(conflictOf(err))
+                  handleWriteError(err, block)
                 }
               })
             }}

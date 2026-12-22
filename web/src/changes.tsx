@@ -86,6 +86,20 @@ export function conflictOf(error: unknown) {
     return (error.details ?? {}) as Conflict
   throw error
 }
+export function handleWriteError(error: unknown, block: (conflict: Conflict) => void) {
+  if (!(error instanceof ApiError) || error.code !== 'UPSTREAM_ERROR') {
+    block(conflictOf(error))
+    return
+  }
+  const warnings = (error.details as { warnings?: unknown } | null)?.warnings
+  if (
+    !Array.isArray(warnings) ||
+    !warnings.length ||
+    !warnings.every((w) => typeof w === 'string' && w.trim())
+  )
+    throw error
+  toast.error(error.message, { description: warnings.join(' '), duration: 10000 })
+}
 export function ConflictView({ data, reload }: { data: Conflict; reload: () => Promise<void> }) {
   const { run, busy } = useAction()
   return (
@@ -207,7 +221,7 @@ export function Backups({
                         result.warnings?.forEach((w) => toast.warning(w))
                         void refresh()
                       } catch (err) {
-                        block(conflictOf(err))
+                        handleWriteError(err, block)
                       }
                     })
                   }}

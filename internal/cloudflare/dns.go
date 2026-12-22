@@ -1,0 +1,225 @@
+package cloudflare
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strings"
+
+	"golang.org/x/net/idna"
+)
+
+func Denied(e error) bool { var p *Error; return errors.As(e, &p) && p.Status == 403 }
+func (c *Client) Accounts(ctx context.Context, fallback string) ([]M, string, error) {
+	a, e := c.List(ctx, "/accounts", url.Values{})
+	if e != nil && !Denied(e) {
+		return nil, "", e
+	}
+	if len(a) > 0 {
+		for i, m := range a {
+			if !Valid(Str(m, "id")) {
+				return nil, "", Upstream("账号标识无效")
+			}
+			a[i] = M{"id": m["id"], "name": c.Red.Clean(Str(m, "name"))}
+		}
+		return a, "", nil
+	}
+	warning := "无可读账号，请设置默认账号 ID"
+	if fallback != "" {
+		return []M{{"id": fallback, "name": fallback}}, "使用手动指定的账号 ID", nil
+	}
+	return []M{}, warning, nil
+}
+
+func (c *Client) Zones(ctx context.Context, account string) ([]M, error) {
+	q := url.Values{}
+	if account != "" {
+		q.Set("account.id", account)
+	}
+	items, e := c.List(ctx, "/zones", q)
+	if e != nil {
+		return nil, e
+	}
+	out := []M{}
+	for _, z := range items {
+		id := Str(Obj(z["account"]), "id")
+		if id == "" {
+			id = Str(z, "account_id")
+		}
+		if account != "" && id != account {
+			continue
+		}
+		out = append(
+			out,
+			M{"id": z["id"], "name": c.Red.Clean(Str(z, "name")), "status": z["status"], "account_id": id},
+		)
+	}
+	return out, nil
+}
+
+func normalize(s string) string {
+	s = strings.TrimSuffix(strings.TrimSpace(s), ".")
+	ascii, e := idna.Lookup.ToASCII(s)
+	if e != nil || len(ascii) > 253 {
+		return ""
+	}
+	for _, l := range strings.Split(ascii, ".") {
+		if len(l) == 0 || len(l) > 63 {
+			return ""
+		}
+	}
+	return strings.ToLower(ascii)
+}
+func target(k Key) string { return strings.ToLower(k.Tunnel) + ".cfargotunnel.com" }
+func zoneFor(name string, zones []M) (string, string) {
+	var id, best string
+	for _, z := range zones {
+		suffix := normalize(Str(z, "name"))
+		if z["status"] == "active" && len(suffix) > len(best) &&
+			(name == suffix || strings.HasSuffix(name, "."+suffix)) {
+			id, best = Str(z, "id"), suffix
+		}
+	}
+	return id, best
+}
+
+func (c *Client) record(v M) M {
+	return M{
+		"id":      v["id"],
+		"type":    v["type"],
+		"name":    c.Red.Clean(Str(v, "name")),
+		"content": c.Red.Clean(Str(v, "content")),
+		"proxied": v["proxied"] == true,
+		"ttl":     v["ttl"],
+	}
+}
+
+func (c *Client) lookup(ctx context.Context, k Key, id, name string) (string, []M, error) {
+	records, e := c.List(ctx, "/zones/"+id+"/dns_records", url.Values{"name": {name}})
+	if Denied(e) {
+		return "permission_denied", []M{}, nil
+	}
+	if e != nil {
+		return "", nil, e
+	}
+	exact := []M{}
+	status := "missing"
+	for _, rec := range records {
+		recordName := normalize(Str(rec, "name"))
+		if recordName == "" {
+			return "", nil, Upstream("DNS 记录格式无效")
+		}
+		if recordName != name {
+			continue
+		}
+		exact = append(exact, c.record(rec))
+		content := normalize(Str(rec, "content"))
+		if rec["type"] != "CNAME" || content != target(k) {
+			status = "conflict_existing_record"
+			if rec["type"] == "CNAME" && strings.HasSuffix(content, ".cfargotunnel.com") {
+				status = "conflict_other_tunnel"
+			}
+			continue
+		}
+		if status != "missing" {
+			continue
+		}
+		status = "unproxied_match"
+		if rec["proxied"] == true {
+			status = "matched"
+		}
+	}
+	return status, exact, nil
+}
+
+var dnsMessages = map[string]string{
+	"invalid_hostname":         "域名无效",
+	"zone_not_found":           "未找到可用区域",
+	"permission_denied":        "无权读取 DNS",
+	"matched":                  "已指向当前隧道",
+	"missing":                  "可创建 CNAME",
+	"unproxied_match":          "已存在未代理的 CNAME",
+	"conflict_existing_record": "已有冲突记录",
+	"conflict_other_tunnel":    "已指向其他隧道",
+}
+
+func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) {
+	zones, e := c.Zones(ctx, k.Account)
+	if e != nil && !Denied(e) {
+		return nil, e
+	}
+	out := []M{}
+	for _, raw := range names {
+		name := normalize(raw)
+		id, zone := zoneFor(name, zones)
+		records := []M{}
+		status := "zone_not_found"
+		switch {
+		case name == "":
+			status = "invalid_hostname"
+		case Denied(e):
+			status = "permission_denied"
+		case Valid(id):
+			var err error
+			status, records, err = c.lookup(ctx, k, id, name)
+			if err != nil {
+				return nil, err
+			}
+		}
+		out = append(
+			out,
+			M{
+				"hostname":            c.Red.Clean(raw),
+				"normalized_hostname": name,
+				"zone_id":             id,
+				"zone_name":           zone,
+				"records":             records,
+				"can_create_cname":    status == "missing",
+				"status":              status,
+				"message":             dnsMessages[status],
+			},
+		)
+	}
+	return out, nil
+}
+
+func (c *Client) CreateDNS(ctx context.Context, k Key, name, zone string) (M, error) {
+	if e := c.Remote(ctx, k); e != nil {
+		return nil, e
+	}
+	results, e := c.Check(ctx, k, []string{name})
+	if e != nil {
+		return nil, e
+	}
+	v := results[0]
+	if zone != "" && v["zone_id"] != zone {
+		return nil, Invalid("区域与域名不匹配")
+	}
+	switch v["status"] {
+	case "matched", "unproxied_match":
+		return M{"created": false, "already_matched": true, "record": v["records"].([]M)[0]}, nil
+	case "missing":
+		var rec M
+		e = c.Do(
+			ctx,
+			"POST",
+			"/zones/"+Str(v, "zone_id")+"/dns_records",
+			M{"type": "CNAME", "name": v["normalized_hostname"], "content": target(k), "proxied": true, "ttl": 1},
+			&rec,
+		)
+		if e != nil {
+			fresh, err := c.Check(ctx, k, []string{name})
+			if err != nil || !strings.HasPrefix(Str(fresh[0], "status"), "conflict") {
+				return nil, e
+			}
+			v = fresh[0]
+		} else {
+			return M{"created": true, "already_matched": false, "record": c.record(rec)}, nil
+		}
+	case "invalid_hostname", "zone_not_found":
+		return nil, Invalid(Str(v, "message"))
+	case "permission_denied":
+		return nil, &Error{403, "UPSTREAM_PERMISSION_DENIED", Str(v, "message"), v}
+	}
+	return nil, &Error{409, "DNS_CONFLICT", "域名存在冲突记录", v}
+}

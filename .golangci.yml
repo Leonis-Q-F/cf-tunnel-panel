@@ -1,0 +1,27 @@
+version: "2"
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - sqlclosecheck
+    - misspell
+    - durationcheck
+    - errname
+    - nilerr
+formatters:
+  enable:
+    - gofmt
+    - goimports
+    - golines
+    - gofumpt
+  settings:
+    gofumpt:
+      module-path: cf-tunnel-panel
+    golines:
+      max-len: 120
+    goimports:
+      local-prefixes:
+        - cf-tunnel-panel
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

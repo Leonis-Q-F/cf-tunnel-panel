@@ -1,0 +1,138 @@
+package crypto
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+
+	"golang.org/x/crypto/argon2"
+)
+
+func Hash(b []byte) string { v := sha256.Sum256(b); return hex.EncodeToString(v[:]) }
+func Exclusive(path, value string) error {
+	f, e := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if e != nil {
+		return e
+	}
+	_, e = f.WriteString(value)
+	if e == nil {
+		e = f.Sync()
+	}
+	return errors.Join(e, f.Close())
+}
+
+type Vault struct{ a cipher.AEAD }
+
+func Open(path, env string, existing bool) (Vault, error) {
+	k := env
+	if k == "" {
+		st, e := os.Lstat(path)
+		if os.IsNotExist(e) && !existing {
+			b := make([]byte, 32)
+			rand.Read(b)
+			k = base64.StdEncoding.EncodeToString(b)
+			if e = Exclusive(path, k); e != nil {
+				return Vault{}, e
+			}
+		} else {
+			if e != nil {
+				return Vault{}, e
+			}
+			if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+				return Vault{}, errors.New("master.key 必须为权限 0600 的普通文件")
+			}
+			b, e := os.ReadFile(path)
+			if e != nil {
+				return Vault{}, e
+			}
+			k = strings.TrimSpace(string(b))
+		}
+	}
+	raw, e := base64.StdEncoding.DecodeString(k)
+	if len(k) == 64 {
+		raw, e = hex.DecodeString(k)
+	}
+	if len(k) == 32 {
+		raw, e = []byte(k), nil
+	}
+	if e != nil || len(raw) != 32 {
+		return Vault{}, errors.New("主密钥应为 32 字节或对应的 Base64、十六进制编码")
+	}
+	block, e := aes.NewCipher(raw)
+	if e != nil {
+		return Vault{}, e
+	}
+	a, e := cipher.NewGCM(block)
+	return Vault{a}, e
+}
+
+func (v Vault) Seal(scope, value string) string {
+	n := make([]byte, v.a.NonceSize())
+	rand.Read(n)
+	return "v1:" + base64.StdEncoding.EncodeToString(v.a.Seal(n, n, []byte(value), []byte(scope)))
+}
+
+func (v Vault) Read(scope, s string) (string, error) {
+	raw, e := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, "v1:"))
+	n := v.a.NonceSize()
+	if e != nil || !strings.HasPrefix(s, "v1:") || len(raw) < n {
+		return "", errors.New("密文无效")
+	}
+	p, e := v.a.Open(nil, raw[:n], raw[n:], []byte(scope))
+	return string(p), e
+}
+
+func password(p string, salt []byte) string {
+	return hex.EncodeToString(salt) + "$" + hex.EncodeToString(argon2.IDKey([]byte(p), salt, 3, 64*1024, 2, 32))
+}
+func Password(p string) string { s := make([]byte, 16); rand.Read(s); return password(p, s) }
+func Verify(p, h string) bool {
+	s, _, _ := strings.Cut(h, "$")
+	b, e := hex.DecodeString(s)
+	return e == nil && len(b) == 16 && subtle.ConstantTimeCompare([]byte(password(p, b)), []byte(h)) == 1
+}
+
+type Redactor struct {
+	mu      sync.RWMutex
+	secrets map[string]bool
+}
+
+func (r *Redactor) Add(values ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.secrets == nil {
+		r.secrets = map[string]bool{}
+	}
+	for _, v := range values {
+		if v != "" {
+			r.secrets[v] = true
+		}
+	}
+}
+
+const MaxLine = 16384
+
+var tokens = regexp.MustCompile(
+	`(?i)(?:bearer\s+|tunnel_token\s*=\s*|--token(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)|eyJ[\w/+_.=-]+`,
+)
+
+func (r *Redactor) Clean(s string) string {
+	if len(s) > MaxLine {
+		return "[超长行已丢弃]"
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for key := range r.secrets {
+		s = strings.ReplaceAll(s, key, "[REDACTED]")
+	}
+	return tokens.ReplaceAllString(s, "[REDACTED]")
+}

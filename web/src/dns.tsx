@@ -6,7 +6,7 @@ import { Blank, Btn, Failure, Loading, Notice, Panel, Tag } from './shared'
 import type { DNSRecord, DNSResult } from './types'
 const labels = {
   matched: '已匹配本隧道',
-  unproxied_match: '未代理警告',
+  unproxied_match: 'DNS 冲突 · 同目标未代理',
   missing: '缺失，可按需创建',
   zone_not_found: '未找到授权 Zone',
   permission_denied: '无 Zone 权限',
@@ -62,9 +62,9 @@ export function DNS({ url, hash, readonly }: { url: string; hash: string; readon
       {q.isLoading ? <Loading /> : !q.data?.results?.length && <Blank>没有可检测的域名</Blank>}
       {q.data?.results?.map((item) => {
         const r = conflict?.hostname === item.hostname ? conflict : item
-        const bad = r.status.startsWith('conflict') || r === conflict
+        const bad = r.status.startsWith('conflict') || r.status === 'unproxied_match' || r === conflict
         return (
-          <Panel key={r.hostname}>
+          <Panel key={r.normalized_hostname || r.hostname}>
             <div className="row">
               <h3 className="grow">
                 <code>{r.hostname}</code>
@@ -81,7 +81,9 @@ export function DNS({ url, hash, readonly }: { url: string; hash: string; readon
             </p>
             {bad && (
               <Notice error>
-                现有记录与隧道目标冲突，禁止静默覆盖。请在 Cloudflare 核对以下记录后重新检测。
+                {r.status === 'unproxied_match'
+                  ? '同目标 CNAME 未开启代理，请在 Cloudflare 核对并启用代理。'
+                  : '现有记录与隧道目标冲突，禁止静默覆盖。请在 Cloudflare 核对以下记录后重新检测。'}
               </Notice>
             )}
             {!!r.records?.length && (

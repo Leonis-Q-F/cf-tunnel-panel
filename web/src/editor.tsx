@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { api, refresh, useAction } from './api'
-import { Btn, Choice, Json, Notice, Tag, TextField, value } from './shared'
+import { Btn, Choice, Json, Notice, Tag, TextField, rawValue, value } from './shared'
 import { ConflictView, DiffView, Fields, conflictOf } from './changes'
 import { OriginFields, originPatch } from './origin'
 import type { Config, Conflict, Operation, Preview, Rule, Zone } from './types'
@@ -26,6 +26,30 @@ const protocols = {
   'smb://': 'SMB',
   'http_status:': 'HTTP 状态码',
   '': '自定义',
+}
+function validHost(name: string, publicName: boolean) {
+  if (!name || /[\s/:@%?#\\*]/.test(name)) return false
+  try {
+    const ascii = new URL('http://' + name).hostname.replace(/\.$/, '')
+    return (
+      ascii.length <= 253 &&
+      (!publicName || ascii.includes('.')) &&
+      ascii.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
+    )
+  } catch {
+    return false
+  }
+}
+function validService(service: string) {
+  if (!/^https?:/i.test(service)) return true
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(service)?.[1]
+  if (!authority || authority.endsWith(':') || /[\s\\]/.test(authority)) return false
+  try {
+    const u = new URL(service)
+    return u.port !== '0' && (u.hostname.startsWith('[') || validHost(u.hostname, false))
+  } catch {
+    return false
+  }
 }
 function Position({ operation, config }: { operation: Operation; config: Config }) {
   if (!('insert_at' in operation || operation.kind === 'reorder_rules')) return null
@@ -118,18 +142,29 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
     panel.current?.scrollTo(0, 0)
   }, [review, conflict])
   function edit(f: FormData): Operation {
+    const nextService = value(f, 'scheme') + rawValue(f, 'address')
     const patch = {
-      service: value(f, 'scheme') + value(f, 'address'),
+      ...(nextService === service ? {} : { service: nextService.trim() }),
       ...originPatch(f, original?.origin_request),
     }
     if (fallback) return { kind: 'update_catch_all', catch_all: patch }
     const hostname = zone
       ? [host.trim() === '@' ? '' : host.trim(), zone].filter(Boolean).join('.')
-      : host.trim()
+      : host
     const insert_at = Number(value(f, 'position'))
-    const data = { ...patch, hostname, path: value(f, 'path') }
+    const path = rawValue(f, 'path')
+    const data = {
+      ...patch,
+      ...(hostname === rule?.hostname ? {} : { hostname: hostname.trim() }),
+      ...(path === (rule?.path ?? '') ? {} : { path }),
+    }
     return rule
-      ? { kind: 'update_rule', rule: data, index: rule.index, insert_at }
+      ? {
+          kind: 'update_rule',
+          rule: data,
+          index: rule.index,
+          ...(insert_at === rule.index ? {} : { insert_at }),
+        }
       : { kind: 'add_rule', rule: data, insert_at }
   }
   function title() {
@@ -139,7 +174,7 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
     return rule ? '编辑规则' : '新增规则'
   }
   const op = review?.operation
-  const dns = op && (('rule' in op && op.rule.hostname !== rule?.hostname) || op.kind === 'delete_rule')
+  const dns = op && (('rule' in op && op.rule.hostname !== undefined) || op.kind === 'delete_rule')
   return (
     <Dialog
       open
@@ -155,7 +190,9 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
       >
         <header>
           <DialogTitle>{title()}</DialogTitle>
-          <DialogDescription>远程托管配置 · v{config.version}</DialogDescription>
+          <DialogDescription>
+            远程托管配置 · {config.version === null ? '未初始化' : 'v' + config.version}
+          </DialogDescription>
         </header>
         {!direct && (
           <form
@@ -166,13 +203,9 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
               const op = edit(f)
               setValidation('')
               if ('rule' in op) {
-                const { hostname, path } = op.rule
-                if (
-                  hostname !== rule?.hostname &&
-                  (!hostname ||
-                    hostname.length > 253 ||
-                    !/^(?:[*][.])?(?:[a-z0-9_-]+[.])+[a-z0-9-]+$/i.test(hostname))
-                )
+                const hostname = op.rule.hostname ?? rule?.hostname ?? ''
+                const path = op.rule.path ?? rule?.path ?? ''
+                if (op.rule.hostname !== undefined && !validHost(hostname.replace(/^[*][.]/, ''), true))
                   return setValidation('请输入完整域名或通配符域名，例如 *.example.com。')
                 if (
                   config.rules.some(
@@ -184,11 +217,21 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                 )
                   return setValidation('已有相同域名和路径的规则。')
               }
-              const address = value(f, 'address')
-              if (!address || (value(f, 'scheme') && address.includes('://')))
-                return setValidation('请在左侧选择协议，并在右侧填写地址。')
-              if (value(f, 'scheme') === 'http_status:' && !/^[1-5][0-9]{2}$/.test(address))
-                return setValidation('请填写有效的 HTTP 状态码。')
+              const changed =
+                'rule' in op
+                  ? op.rule.service
+                  : op.kind === 'update_catch_all'
+                    ? op.catch_all.service
+                    : undefined
+              if (changed !== undefined) {
+                if (!validService(changed))
+                  return setValidation('请输入有效的 HTTP 或 HTTPS 主机和端口（1–65535）。')
+                const address = value(f, 'address')
+                if (!address || (value(f, 'scheme') && address.includes('://')))
+                  return setValidation('请在左侧选择协议，并在右侧填写地址。')
+                if (value(f, 'scheme') === 'http_status:' && !/^[1-5][0-9]{2}$/.test(address))
+                  return setValidation('请填写有效的 HTTP 状态码。')
+              }
               void run(() => preview(op))
             }}
             onInvalid={(e) => {
@@ -197,6 +240,9 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
             }}
           >
             <div className="inside stack">
+              {original && JSON.stringify(original).includes('[REDACTED]') && (
+                <Notice>部分字段已脱敏，保持未修改将保留远端原始值。替换时请填写完整内容。</Notice>
+              )}
               {failed && (
                 <Notice>本机源站探测异常，请检查地址和端口。隧道在线状态与源站探测结果相互独立。</Notice>
               )}
@@ -332,8 +378,13 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
               const f = new FormData(e.currentTarget)
               void run(async () => {
                 try {
-                  await api(url + '/config', 'PUT', body(review.operation, value(f, 'summary')))
+                  const result = await api<{ warnings: string[] }>(
+                    url + '/config',
+                    'PUT',
+                    body(review.operation, value(f, 'summary')),
+                  )
                   toast.success('配置已更新，原配置已备份')
+                  result.warnings?.forEach((w) => toast.warning(w))
                   close()
                   void refresh()
                 } catch (err) {

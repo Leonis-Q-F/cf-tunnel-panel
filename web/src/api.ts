@@ -15,6 +15,15 @@ export class ApiError extends Error {
     super(message)
   }
 }
+export function clearSession() {
+  void client.cancelQueries({ queryKey: ['/auth/status'] })
+  client.setQueryData(['/auth/status', undefined], {
+    initialized: true,
+    authenticated: false,
+    username: '',
+    requires_setup_token: false,
+  })
+}
 export async function api<T>(
   path: string,
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
@@ -28,8 +37,8 @@ export async function api<T>(
   })
   if (response.ok) return response.json()
   const data = await response.json().catch(() => null)
-  if (response.status === 401 && !path.startsWith('/auth/'))
-    void client.invalidateQueries({ queryKey: ['/auth/status'] })
+  if (response.status === 401 && !['/auth/status', '/auth/setup', '/auth/login'].includes(path))
+    clearSession()
   const message =
     response.status === 429
       ? '请求过于频繁，请稍后再试。'

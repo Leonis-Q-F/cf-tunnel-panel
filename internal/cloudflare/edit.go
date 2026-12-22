@@ -3,7 +3,11 @@ package cloudflare
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"net"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"cf-tunnel-panel/internal/crypto"
@@ -17,24 +21,101 @@ func Integer(v any) (int, bool) {
 	return int(i), ok && e == nil && i >= 0 && i <= 2147483647
 }
 
+type RulePatch struct {
+	Hostname *string
+	Path     *string
+	Service  *string
+}
+
+func ValidHTTPService(s string) bool {
+	lower := strings.ToLower(s)
+	if !strings.HasPrefix(lower, "http:") && !strings.HasPrefix(lower, "https:") {
+		return true
+	}
+	u, e := url.Parse(s)
+	if e != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	host := u.Hostname()
+	if net.ParseIP(host) == nil &&
+		(normalize(host) == "" || strings.HasPrefix(u.Host, "[") || strings.Count(u.Host, ":") > 1) {
+		return false
+	}
+	if net.ParseIP(host) != nil && strings.Contains(host, ":") && !strings.HasPrefix(u.Host, "[") {
+		return false
+	}
+	if u.Port() == "" {
+		return true
+	}
+	n, e := strconv.ParseUint(u.Port(), 10, 16)
+	return e == nil && n > 0
+}
+
+func masked(v string) bool {
+	return strings.Contains(v, "[REDACTED]") || strings.Contains(v, "[超长行已丢弃]")
+}
+
+func (p RulePatch) apply(m M, last bool) error {
+	for k, v := range map[string]*string{"hostname": p.Hostname, "path": p.Path, "service": p.Service} {
+		if v == nil {
+			continue
+		}
+		if masked(*v) || last && k != "service" {
+			return Invalid("规则字段无效或包含脱敏标记")
+		}
+		if k == "path" && *v == "" {
+			delete(m, k)
+			continue
+		}
+		if k == "service" && !ValidHTTPService(*v) {
+			return Invalid("HTTP 源站主机或端口无效")
+		}
+		m[k] = *v
+	}
+	return nil
+}
+
+func (c Config) SameRules(other Config) bool {
+	if len(c.Rules()) != len(other.Rules()) {
+		return false
+	}
+	normalizeRule := func(v any) M {
+		rule := maps.Clone(Obj(v))
+		for _, k := range []string{"path", "hostname"} {
+			if rule[k] == "" {
+				delete(rule, k)
+			}
+		}
+		if o, ok := rule["originRequest"].(M); ok && len(o) == 0 {
+			delete(rule, "originRequest")
+		}
+		return rule
+	}
+	for i, v := range c.Rules() {
+		if string(JSON(normalizeRule(v))) != string(JSON(normalizeRule(other.Rules()[i]))) {
+			return false
+		}
+	}
+	return true
+}
+
 func patch(m, p M, last bool) error {
 	if p == nil {
 		return Invalid("缺少规则")
 	}
-	for k, v := range p {
+	for k := range p {
 		switch k {
-		case "hostname", "path", "service":
-			s, ok := v.(string)
-			if !ok || last && k != "service" && s != Str(m, k) {
-				return Invalid("规则字段无效")
-			}
-			if Str(m, k) != s || m[k] != nil {
-				m[k] = s
-			}
-		case "origin_request_patch", "clear_origin_request_fields":
+		case "hostname", "path", "service", "origin_request_patch", "clear_origin_request_fields":
 		default:
 			return Invalid("规则字段未知")
 		}
+	}
+	var changes RulePatch
+	if json.Unmarshal(JSON(p), &changes) != nil {
+		return Invalid("规则字段无效")
+	}
+	if e := changes.apply(m, last); e != nil {
+		return e
 	}
 	if strings.TrimSpace(Str(m, "service")) == "" || last != catch(m) {
 		return Invalid("服务或兜底规则无效")
@@ -67,6 +148,9 @@ func patch(m, p M, last bool) error {
 		default:
 			_, ok = v.(string)
 		}
+		if text, isString := v.(string); isString && masked(text) {
+			return Invalid("请勿提交脱敏值")
+		}
 		if !ok {
 			return Invalid("源站字段类型无效，超时应为整数秒")
 		}
@@ -75,6 +159,9 @@ func patch(m, p M, last bool) error {
 			m["originRequest"] = o
 		}
 		o[key] = v
+	}
+	if len(o) == 0 && len(Array(p["clear_origin_request_fields"])) > 0 {
+		delete(m, "originRequest")
 	}
 	return nil
 }

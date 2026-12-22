@@ -61,7 +61,7 @@ img="cf-tunnel-panel:$run-$native"
 panel="$run-panel"
 fake="$run-fake"
 api=http://127.0.0.1:18787/client/v4
-remote="$api/accounts/acc1/cfd_tunnel/tun1"
+remote="$api/accounts/11111111111111111111111111111111/cfd_tunnel/tun1"
 base=http://127.0.0.1:18080
 CGO_ENABLED=0 GOOS=linux GOARCH=$native go build -o "$work/fake-cf" ./cmd/fake-cf
 printf '%s\n' '#!/bin/sh' 'set -eu' \
@@ -96,8 +96,8 @@ docker exec "$panel" wget -qO- http://127.0.0.1:8081
 
 ## 4. 浏览器初始化与静态资源
 
-1. 使用新浏览器配置文件打开 [本机面板](http://127.0.0.1:18080/)，宽屏视口设为 1440 × 900。在本机终端执行 `docker exec "$panel" cat /data/setup.token`，将值填入「一次性初始化令牌」，创建测试管理员。执行 `docker exec "$panel" test ! -e /data/setup.token` 验证令牌已删除。
-2. 在「凭据与安全设置」添加凭据，名称填 `test`，Cloudflare API Token 填 `fake-api-token`，默认账号 ID 填 `acc1`，勾选「设为当前凭据」。保存后验证权限，检查两个账号、各项能力和凭据掩码。切换到 Secondary 后应看到不同隧道，再切回 Main。
+1. 使用新浏览器配置文件打开 [本机面板](http://127.0.0.1:18080/)，宽屏视口设为 1440 × 900。在本机终端执行 `docker exec "$panel" cat /data/setup.token`，将值填入「一次性初始化令牌」，创建测试管理员。执行 `docker exec "$panel" test ! -e /data/setup.token` 验证令牌已删除。检查启动日志仅提示文件路径，未输出令牌。
+2. 在「凭据与安全设置」添加凭据，名称填 `test`，Cloudflare API Token 填 `fake-api-token`，默认账号 ID 填 `11111111111111111111111111111111`，勾选「设为当前凭据」。保存后验证权限，检查两个账号、各项能力和凭据掩码。切换到 Secondary 后应看到不同隧道，再切回 Main。将默认账号 ID 暂改为测试令牌，确认表单拦截后恢复原账号 ID。
 3. 打开 `nas-prod`，在 `/tunnels/tun1` 刷新。应能加载转发规则和版本 v0。检查浏览器网络面板，首页使用 `no-cache`，带哈希的 JS、CSS、SVG 响应包含正确 MIME 和 `immutable`。`/assets/missing.js` 返回 404，`/api/v1/missing` 返回 404 和 JSON 错误码 `NOT_FOUND`。所有变更请求都有 `X-CF-Panel-Request: 1`。SSE 为同源 GET，使用会话 Cookie。
 4. 切换深色模式，视口改为 390 × 844，打开规则抽屉，检查标题、输入框、底部操作区与滚动。取消编辑，切回浅色和宽屏。检查 `local-demo` 仅显示只读信息，`empty` 可初始化空配置。随后回到 `nas-prod`。
 
@@ -128,13 +128,16 @@ curl -fsS -H 'Authorization: Bearer fake-api-token' -H 'Content-Type: applicatio
 4. 预期 PUT 返回 `409 CONFIG_CONFLICT`。核对「远端最新变更」和「你的变更与远端配置对比」，远端端口仍为 8082，备份数量未变。点击「重新加载远端最新配置」。如需单独验证散列检查，重新预览后以 `{"same_version":true}` 重复外部编辑。
 5. 在「备份与回滚」选择 v0 的「对比差异」，填写原因并执行「安全回滚」。检查原地址和顺序已恢复、版本递增，并新增一条「回滚前」备份。
 
+6. 首次初始化新隧道时，辅助服务返回 `result: null`。确认界面仅允许初始化。将测试凭据改为 `missing-config`，重读已有隧道后应看到上游未返回正文的只读提示。恢复 `fake-api-token`。
+7. 在辅助服务中给单条规则设置带密码的测试 URL 和 `/keyjson` 路径。打开抽屉，仅修改连接超时。核对预览及提交请求均只传 `origin_request_patch`，辅助服务中的 URL 和路径保持原值。再次编辑时，端口 0、65536 应触发表单错误，`测试.example.com` 和合法端口应能预览。
+
 ## 6. DNS 与源站
 
 - 将首条规则域名改为 `conflict.example.com`，预览后提交。进入「DNS 解析」，确认 A 记录 `192.0.2.1` 可见，冲突项没有创建按钮。`ssh.example.com` 初始缺失，点击「创建代理 CNAME」，重新检测后显示已匹配，目标为 `tun1.cfargotunnel.com`，代理已开启。
 - 在已登录页面的开发者工具控制台执行以下请求。预期 `409 DNS_CONFLICT`，返回已有记录详情，原记录保持不变。
 
 ```js
-const result = await fetch('/api/v1/accounts/acc1/tunnels/tun1/dns/cname', {
+const result = await fetch('/api/v1/accounts/11111111111111111111111111111111/tunnels/tun1/dns/cname', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', 'X-CF-Panel-Request': '1' },
   body: JSON.stringify({ hostname: 'conflict.example.com', zone_id: 'z1' }),
@@ -149,7 +152,7 @@ console.log(result.status, await result.json())
 1. 进入「本机连接器」，初始模式为仅管理，启动按钮禁用。`docker top "$panel"` 应只显示面板和本地测试源站。切换到「管理并在本机运行」，点击「通过 API Token 拉取 Tunnel Token」。保持自动运行和允许多副本关闭。
 2. 点击「启动」，应收到 `409 REMOTE_CONNECTOR_ACTIVE`，确认窗口列出活跃连接。此时仍无连接器进程。点击「确认本次重复启动」，检查 PID、启动时间和实时终端。`docker top "$panel"` 中可见 `/tmp/connector`，参数中无令牌。
 3. 日志出现 `ready` 和 `[REDACTED]`。历史日志、实时日志和网络响应中均不应含测试脚本输出的明文密钥。检查日志流为 `text/event-stream`，包含 `status`、`log` 和每 15 秒一次的 `ping`。点击停止，PID 清空。再次启动仍应被远端活跃连接拦截，取消确认。
-4. 保留辅助服务和卷，重启面板。检查管理员、原凭据、备份和审计记录仍在。新浏览器会话用原密码登录，验证权限并重新打开隧道。已保存的 Tunnel Token 应显示「API 拉取」，无需再次获取即可触发重复启动确认。确认后启动再停止，验证重启后解密可用。
+4. 保留辅助服务和卷，重启面板。检查管理员、原凭据、备份和审计记录仍在。新浏览器会话用原密码登录，验证权限并重新打开隧道。已保存的 Tunnel Token 应显示「API 拉取」，无需再次获取即可触发重复启动确认。确认后启动再停止，验证重启后解密可用。重启时保留原浏览器日志页，重连后核对 `boot_id` 已更换，从 `seq=1` 开始显示新日志，并核对断线期间的日志未重复。
 
 ```bash
 docker restart "$panel"
@@ -158,6 +161,8 @@ docker exec "$panel" cf-tunnel-panel -healthcheck
 docker exec "$panel" test ! -e /data/setup.token
 docker top "$panel"
 ```
+
+5. 分别在密码修改和退出登录操作前清除浏览器会话 Cookie，提交后应收到 `401` 并回到登录页。两次验证之间重新登录。
 
 测试源站由 `docker exec` 启动，重启后如需再次探测，请重跑第 3 节的 `nc` 命令。最后只清理本次创建的测试资源。
 

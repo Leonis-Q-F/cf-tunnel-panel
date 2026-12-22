@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS admin_users(id INTEGER PRIMARY KEY CHECK(id=1),userna
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,user_id INTEGER REFERENCES admin_users(id),expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cf_credentials(id TEXT PRIMARY KEY,name TEXT,api_token TEXT,default_account_id TEXT,is_active INTEGER,created_at TEXT,updated_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON cf_credentials(is_active) WHERE is_active=1;
-CREATE TABLE IF NOT EXISTS tunnel_runners(account_id TEXT,tunnel_id TEXT,mode TEXT,auto_start INTEGER,allow_duplicate INTEGER,token_source TEXT,tunnel_token TEXT,PRIMARY KEY(account_id,tunnel_id));
+CREATE TABLE IF NOT EXISTS tunnel_runners(account_id TEXT,tunnel_id TEXT,mode TEXT,auto_start INTEGER,allow_duplicate INTEGER,token_source TEXT,tunnel_token TEXT,profile_id TEXT NOT NULL DEFAULT '',PRIMARY KEY(account_id,tunnel_id));
 CREATE TABLE IF NOT EXISTS config_backups(id INTEGER PRIMARY KEY,account_id TEXT,tunnel_id TEXT,remote_version INTEGER,config_hash TEXT,summary TEXT,source TEXT,actor TEXT,rule_count INTEGER,created_at TEXT,config_json TEXT);
 CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,user_id INTEGER REFERENCES admin_users(id),account_id TEXT,tunnel_id TEXT,version INTEGER,hash TEXT,config_json TEXT,expires INTEGER);
 CREATE INDEX IF NOT EXISTS snap_lookup ON snapshots(user_id,account_id,tunnel_id,version,hash);
@@ -84,6 +84,16 @@ func (d *DB) init(dir, key string) error {
 	return d.Tx(func(tx *sql.Tx) error {
 		if _, e := tx.Exec(schema); e != nil {
 			return e
+		}
+		var bound bool
+		if e := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('tunnel_runners') WHERE name='profile_id')").
+			Scan(&bound); e != nil {
+			return e
+		}
+		if !bound {
+			if _, e := tx.Exec("ALTER TABLE tunnel_runners ADD COLUMN profile_id TEXT NOT NULL DEFAULT ''"); e != nil {
+				return e
+			}
 		}
 		var check string
 		err := tx.QueryRow("SELECT value FROM meta WHERE key='sentinel'").Scan(&check)

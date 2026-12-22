@@ -141,7 +141,8 @@ export function Backups({
           <div className="row item" key={b.id}>
             <div className="grow">
               <h3>
-                v{b.remote_version} · {sources[b.source]} · {b.rule_count} 条规则
+                {b.remote_version === null ? '未初始化' : 'v' + b.remote_version} · {sources[b.source]} ·{' '}
+                {b.rule_count} 条规则
               </h3>
               {b.summary}
               <p>
@@ -164,7 +165,12 @@ export function Backups({
       {preview && (
         <Modal
           wide
-          title={'对比当前 v' + preview.current_version + ' 与备份 v' + preview.backup.remote_version}
+          title={
+            '对比当前 v' +
+            preview.current_version +
+            ' 与备份 ' +
+            (preview.backup.remote_version === null ? '未初始化' : 'v' + preview.backup.remote_version)
+          }
           close={close}
           busy={busy}
         >
@@ -179,7 +185,7 @@ export function Backups({
           ) : (
             <>
               <DiffView diff={preview.diff} />
-              {!readonly && (
+              {!readonly && preview.can_rollback && (
                 <form
                   className="stack"
                   onSubmit={(e) => {
@@ -187,13 +193,18 @@ export function Backups({
                     const f = new FormData(e.currentTarget)
                     void run(async () => {
                       try {
-                        await api(path + '/' + preview.backup.id + '/rollback', 'POST', {
-                          base_version: preview.current_version,
-                          base_config_hash: preview.current_config_hash,
-                          reason: value(f, 'reason'),
-                        })
+                        const result = await api<{ warnings: string[] }>(
+                          path + '/' + preview.backup.id + '/rollback',
+                          'POST',
+                          {
+                            base_version: preview.current_version,
+                            base_config_hash: preview.current_config_hash,
+                            reason: value(f, 'reason'),
+                          },
+                        )
                         close()
                         toast.success('已回滚并备份原配置')
+                        result.warnings?.forEach((w) => toast.warning(w))
                         void refresh()
                       } catch (err) {
                         block(conflictOf(err))

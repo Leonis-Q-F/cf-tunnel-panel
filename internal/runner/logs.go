@@ -16,6 +16,7 @@ type Event struct {
 	Data cf.M
 }
 type Logs struct {
+	BootID        string
 	mu            sync.Mutex
 	ring          []cf.M
 	capacity, seq int
@@ -63,11 +64,11 @@ func (l *Logs) line(stream, msg string) {
 		level = "warn"
 	}
 	row := cf.M{
-		"seq":       l.seq + 1,
+		"boot_id": l.BootID, "seq": l.seq + 1,
 		"timestamp": store.Now(),
 		"stream":    stream,
 		"level":     level,
-		"message":   l.red.Clean(msg),
+		"message":   l.red.Log(msg),
 	}
 	if len(l.ring) < l.capacity {
 		l.ring = append(l.ring, row)

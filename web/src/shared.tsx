@@ -190,8 +190,11 @@ export function date(value: string) {
 export function Json({ value }: { value: unknown }) {
   return <pre>{JSON.stringify(value, null, 2)}</pre>
 }
+export function rawValue(form: FormData, key: string) {
+  return String(form.get(key) ?? '')
+}
 export function value(form: FormData, key: string) {
-  return String(form.get(key) ?? '').trim()
+  return rawValue(form, key).trim()
 }
 export function TokenNote() {
   return (

@@ -2,9 +2,11 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"strings"
@@ -20,11 +22,14 @@ import (
 )
 
 type settings struct {
-	key                 cf.Key
-	mode, token, source string
-	auto, allow         bool
+	key                          cf.Key
+	mode, token, source, profile string
+	auto, allow                  bool
 }
 type Manager struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	bootID string
 	mu     sync.Mutex
 	items  map[cf.Key]*Runner
 	db     *store.DB
@@ -33,8 +38,10 @@ type Manager struct {
 	closed bool
 }
 type Runner struct {
-	mu sync.Mutex
-	m  *Manager
+	opMu      sync.Mutex
+	stateMu   sync.RWMutex
+	published cf.M
+	m         *Manager
 	settings
 	Logs                  Logs
 	status, started, last string
@@ -48,7 +55,16 @@ type Runner struct {
 func New(d *store.DB, c config.Config, r *crypto.Redactor) (*Manager, error) {
 	m := &Manager{items: map[cf.Key]*Runner{}, db: d, cfg: c, red: r}
 	rows, e := store.List(d, func(row *sql.Rows, s *settings) error {
-		if e := row.Scan(&s.key.Account, &s.key.Tunnel, &s.mode, &s.auto, &s.allow, &s.source, &s.token); e != nil {
+		if e := row.Scan(
+			&s.key.Account,
+			&s.key.Tunnel,
+			&s.mode,
+			&s.auto,
+			&s.allow,
+			&s.source,
+			&s.token,
+			&s.profile,
+		); e != nil {
 			return e
 		}
 		if s.token == "" {
@@ -61,16 +77,27 @@ func New(d *store.DB, c config.Config, r *crypto.Redactor) (*Manager, error) {
 		r.Add(token)
 		s.token = token
 		return nil
-	}, "SELECT * FROM tunnel_runners")
+	}, "SELECT account_id,tunnel_id,mode,auto_start,allow_duplicate,token_source,tunnel_token,profile_id FROM tunnel_runners")
 	if e != nil {
 		return nil, e
 	}
+	m.ctx, m.cancel = context.WithCancel(context.Background())
+	m.bootID = rand.Text()
 	for _, s := range rows {
 		x := m.Get(s.key)
 		x.settings = s
-		if s.auto && s.mode == "manage_and_run" {
-			go func() { _, _ = x.Action(context.Background(), "start", false) }()
+		if !s.auto || s.mode != "manage_and_run" {
+			x.change("stopped", "")
+			continue
 		}
+		x.change("starting", "")
+		go func() {
+			x.opMu.Lock()
+			defer x.opMu.Unlock()
+			if x.auto && x.status == "starting" {
+				_ = x.start(m.ctx, false, true)
+			}
+		}()
 	}
 	return m, nil
 }
@@ -84,13 +111,15 @@ func (m *Manager) Get(k cf.Key) *Runner {
 			settings: settings{key: k, mode: "manage_only", source: "none"},
 			status:   "stopped",
 			closed:   m.closed,
-			Logs:     Logs{capacity: m.cfg.LogRingSize, listeners: map[chan Event]bool{}, red: m.red},
+			Logs:     Logs{BootID: m.bootID, capacity: m.cfg.LogRingSize, listeners: map[chan Event]bool{}, red: m.red},
 		}
+		m.items[k].published = m.items[k].summary()
 	}
 	return m.items[k]
 }
 
 func (m *Manager) Close() {
+	m.cancel()
 	m.mu.Lock()
 	m.closed = true
 	all := []*Runner{}
@@ -99,25 +128,35 @@ func (m *Manager) Close() {
 	}
 	m.mu.Unlock()
 	for _, r := range all {
-		r.mu.Lock()
+		r.opMu.Lock()
 		r.closed = true
 		r.stop()
-		r.mu.Unlock()
+		r.opMu.Unlock()
 	}
 }
 
 func (m *Manager) Active() int {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	n := 0
+	all := make([]*Runner, 0, len(m.items))
 	for _, r := range m.items {
+		all = append(all, r)
+	}
+	m.mu.Unlock()
+	n := 0
+	for _, r := range all {
 		if r.Summary()["pid"] != 0 {
 			n++
 		}
 	}
 	return n
 }
-func (r *Runner) Summary() cf.M { r.mu.Lock(); defer r.mu.Unlock(); return r.summary() }
+
+func (r *Runner) Summary() cf.M {
+	r.stateMu.RLock()
+	defer r.stateMu.RUnlock()
+	return maps.Clone(r.published)
+}
+
 func (r *Runner) summary() cf.M {
 	pid := 0
 	if r.cmd != nil {
@@ -128,6 +167,7 @@ func (r *Runner) summary() cf.M {
 		mask = "********"
 	}
 	return cf.M{
+		"boot_id":                    r.Logs.BootID,
 		"mode":                       r.mode,
 		"status":                     r.status,
 		"auto_start":                 r.auto,
@@ -144,9 +184,13 @@ func (r *Runner) summary() cf.M {
 
 func (r *Runner) change(state, msg string) {
 	r.status, r.last = state, r.m.red.Clean(msg)
+	snapshot := r.summary()
+	r.stateMu.Lock()
+	r.published = snapshot
+	r.stateMu.Unlock()
 	r.Logs.mu.Lock()
 	defer r.Logs.mu.Unlock()
-	r.Logs.publish(Event{"status", r.summary()})
+	r.Logs.publish(Event{"status", snapshot})
 }
 
 func TokenIdentity(token string) (cf.Key, bool) {
@@ -166,9 +210,12 @@ func validate(k cf.Key, token string) error {
 }
 
 func (r *Runner) Configure(ctx context.Context, c *cf.Client, p cf.M) (cf.M, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
 	s := r.settings
+	if c != nil {
+		s.profile = c.ProfileID
+	}
 	s.mode = cf.Str(p, "mode")
 	if s.mode != "manage_only" && s.mode != "manage_and_run" {
 		return nil, cf.Invalid("运行模式无效")
@@ -212,7 +259,7 @@ func (r *Runner) Configure(ctx context.Context, c *cf.Client, p cf.M) (cf.M, err
 		encrypted = r.m.db.Seal("runner"+s.key.Path(), s.token)
 	}
 	_, e := r.m.db.Exec(
-		"INSERT OR REPLACE INTO tunnel_runners VALUES(?,?,?,?,?,?,?)",
+		"INSERT OR REPLACE INTO tunnel_runners(account_id,tunnel_id,mode,auto_start,allow_duplicate,token_source,tunnel_token,profile_id) VALUES(?,?,?,?,?,?,?,?)",
 		s.key.Account,
 		s.key.Tunnel,
 		s.mode,
@@ -220,6 +267,7 @@ func (r *Runner) Configure(ctx context.Context, c *cf.Client, p cf.M) (cf.M, err
 		s.allow,
 		s.source,
 		encrypted,
+		s.profile,
 	)
 	if e != nil {
 		return nil, e
@@ -230,6 +278,42 @@ func (r *Runner) Configure(ctx context.Context, c *cf.Client, p cf.M) (cf.M, err
 	r.settings = s
 	r.change(r.status, r.last)
 	return r.summary(), nil
+}
+
+func (r *Runner) Delete(ctx context.Context, c *cf.Client, cleanup bool) (cf.M, error) {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	if e := c.Remote(ctx, r.key); e != nil {
+		return nil, e
+	}
+	if cleanup {
+		if e := c.Do(ctx, "DELETE", r.key.Path()+"/connections", nil, nil); e != nil {
+			return nil, e
+		}
+	} else {
+		conns, e := c.Connections(ctx, r.key)
+		if e != nil {
+			return nil, e
+		}
+		if len(conns) > 0 {
+			return nil, &cf.Error{
+				Status:  409,
+				Code:    "REMOTE_CONNECTOR_ACTIVE",
+				Message: "仍有活跃连接器",
+				Details: cf.M{"active_connection_count": len(conns), "connectors": conns},
+			}
+		}
+	}
+	if e := c.Do(ctx, "DELETE", r.key.Path(), nil, nil); e != nil {
+		return nil, e
+	}
+	running := r.cmd != nil
+	r.stop()
+	r.settings = settings{key: r.key, mode: "manage_only", source: "none"}
+	r.restarts = 0
+	r.change("stopped", "")
+	_, e := r.m.db.Exec("DELETE FROM tunnel_runners WHERE account_id=? AND tunnel_id=?", r.key.Account, r.key.Tunnel)
+	return cf.M{"deleted": true, "stopped_local_runner": running}, e
 }
 
 func (r *Runner) stop() {
@@ -253,8 +337,8 @@ func (r *Runner) stop() {
 }
 
 func (r *Runner) Action(ctx context.Context, action string, force bool) (cf.M, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
 	if action == "stop" || action == "restart" {
 		r.stop()
 	}
@@ -265,27 +349,34 @@ func (r *Runner) Action(ctx context.Context, action string, force bool) (cf.M, e
 		r.timer.Stop()
 		r.timer = nil
 	}
-	e := r.start(ctx, force)
+	e := r.start(ctx, force, false)
 	return r.summary(), e
 }
 
-func (r *Runner) start(ctx context.Context, force bool) error {
+func (r *Runner) start(ctx context.Context, force, automatic bool) error {
 	if r.closed || r.mode != "manage_and_run" {
 		return &cf.Error{Status: 409, Code: "MANAGE_ONLY_MODE", Message: "仅管理模式禁止启动", Details: cf.M{}}
 	}
 	r.change("starting", "")
-	e := r.launch(ctx, force)
+	e := r.launch(ctx, force, automatic)
 	if e != nil && r.status == "starting" {
 		r.change("error", e.Error())
 	}
 	return e
 }
 
-func (r *Runner) launch(ctx context.Context, force bool) error {
+func (r *Runner) launch(ctx context.Context, force, automatic bool) error {
 	if e := validate(r.key, r.token); e != nil {
 		return e
 	}
-	p, e := r.m.db.Profile("")
+	id := ""
+	if automatic {
+		id = r.profile
+	}
+	p, e := r.m.db.Profile(id)
+	if id != "" && errors.Is(e, sql.ErrNoRows) {
+		p, e = r.m.db.Profile("")
+	}
 	if e != nil {
 		return cf.Invalid("请先配置 API 凭据")
 	}
@@ -305,6 +396,20 @@ func (r *Runner) launch(ctx context.Context, force bool) error {
 			Message: r.last,
 			Details: cf.M{"active_connection_count": len(conns), "connectors": conns},
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.profile != p.ID {
+		if _, e = r.m.db.Exec(
+			"UPDATE tunnel_runners SET profile_id=? WHERE account_id=? AND tunnel_id=?",
+			p.ID,
+			r.key.Account,
+			r.key.Tunnel,
+		); e != nil {
+			return e
+		}
+		r.profile = p.ID
 	}
 	cmd := exec.Command(r.m.cfg.CloudflaredBinary, "tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:0", "run")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -328,8 +433,8 @@ func (r *Runner) launch(ctx context.Context, force bool) error {
 		stdout.flush()
 		stderr.flush()
 		close(done)
-		r.mu.Lock()
-		defer r.mu.Unlock()
+		r.opMu.Lock()
+		defer r.opMu.Unlock()
 		if r.cmd != cmd {
 			return
 		}
@@ -339,13 +444,13 @@ func (r *Runner) launch(ctx context.Context, force bool) error {
 		r.change("backing_off", "连接器意外退出")
 		var retry *time.Timer
 		retry = time.AfterFunc(time.Second<<min(r.restarts-1, 5), func() {
-			r.mu.Lock()
-			defer r.mu.Unlock()
+			r.opMu.Lock()
+			defer r.opMu.Unlock()
 			if r.timer != retry {
 				return
 			}
 			r.timer = nil
-			_ = r.start(context.Background(), false)
+			_ = r.start(r.m.ctx, false, true)
 		})
 		r.timer = retry
 	}()

@@ -20,12 +20,17 @@ func (s *Server) summary(q *request, c *cf.Client, t M) (M, string) {
 	warning := ""
 	if e != nil {
 		conn = []M{}
-		warning = "无法读取连接器状态 " + k.Tunnel
+		warning = "连接器状态未知（查询失败）"
+		if cf.Denied(e) {
+			warning = "连接器状态未知（权限不足）"
+		}
 	}
 	m := M{
 		"id":                      k.Tunnel,
 		"account_id":              k.Account,
 		"connectors":              conn,
+		"connections_unknown":     e != nil,
+		"connections_warning":     warning,
 		"active_connection_count": len(conn),
 		"runner":                  s.runners.Get(k).Summary(),
 		"remote_config":           t["config_src"] == "cloudflare",
@@ -55,7 +60,7 @@ func (s *Server) tunnels(q *request) (any, error) {
 			m, w := s.summary(q, c, t)
 			items = append(items, m)
 			if w != "" {
-				warnings = append(warnings, w)
+				warnings = append(warnings, cf.Str(m, "name")+" · "+w)
 			}
 		}
 		return M{"items": items, "warnings": warnings}, nil
@@ -79,12 +84,13 @@ func (s *Server) tunnels(q *request) (any, error) {
 	save := q.body["save_tunnel_token"] == true
 	r := s.runners.Get(q.key)
 	_, e = r.Configure(q.Context(), c, M{"mode": mode, "auto_start": q.body["auto_start"], "fetch_token_from_cf": save})
+	warnings := []string{}
 	if e != nil {
-		return nil, e
+		warnings = append(warnings, "隧道已创建，本机连接器设置和 Tunnel Token 未保存，请检查权限后重新配置。")
 	}
 	m, _ := s.summary(q, c, t)
 	q.status = 201
-	return M{"tunnel": m, "tunnel_token_saved": save}, nil
+	return M{"tunnel": m, "tunnel_token_saved": save && e == nil, "warnings": warnings}, nil
 }
 
 func (s *Server) tunnel(q *request) (any, error) {
@@ -96,27 +102,7 @@ func (s *Server) tunnel(q *request) (any, error) {
 	k := q.key
 	if q.Method == "DELETE" {
 		defer s.lock(k)()
-		if e = c.Remote(ctx, k); e != nil {
-			return nil, e
-		}
-		r := s.runners.Get(k)
-		running := r.Summary()["pid"] != 0
-		if _, e = r.Configure(ctx, c, M{"mode": "manage_only", "auto_start": false}); e != nil {
-			return nil, e
-		}
-		if q.URL.Query().Get("cleanup_connections") == "true" {
-			if e = c.Do(ctx, "DELETE", k.Path()+"/connections", nil, nil); e != nil {
-				return nil, e
-			}
-		}
-		if e = c.Do(ctx, "DELETE", k.Path(), nil, nil); e != nil {
-			return nil, e
-		}
-		if _, e = r.Configure(ctx, c, M{"mode": "manage_only", "clear_tunnel_token": true}); e != nil {
-			return nil, e
-		}
-		_, e = s.db.Exec("DELETE FROM tunnel_runners WHERE account_id=? AND tunnel_id=?", k.Account, k.Tunnel)
-		return M{"deleted": true, "stopped_local_runner": running}, e
+		return s.runners.Get(k).Delete(ctx, c, q.URL.Query().Get("cleanup_connections") == "true")
 	}
 	t, e := c.Get(ctx, k.Path())
 	if e != nil {
@@ -185,7 +171,8 @@ func (s *Server) probe(q *request) (any, error) {
 			return nil, cf.Readonly()
 		}
 		rules = []M{}
-		for _, v := range cfg.Rules() {
+		ingress := cfg.Rules()
+		for _, v := range ingress[:max(0, len(ingress)-1)] {
 			m := cf.Obj(v)
 			m["origin_request"] = cf.Origin(cf.Obj(m["originRequest"]))
 			rules = append(rules, m)
@@ -204,7 +191,7 @@ func (s *Server) run(q *request) (any, error) {
 	r := s.runners.Get(q.key)
 	action := path.Base(q.URL.Path)
 	if action == "logs" {
-		return M{"items": r.Logs.Tail(q.limit(200))}, nil
+		return M{"boot_id": r.Logs.BootID, "items": r.Logs.Tail(q.limit(200))}, nil
 	}
 	defer s.lock(q.key)()
 	if action == "runner" {

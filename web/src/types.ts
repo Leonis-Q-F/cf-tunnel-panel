@@ -54,6 +54,7 @@ export type Connector = {
 }
 export type Mode = 'manage_only' | 'manage_and_run'
 export type Runner = {
+  boot_id: string
   mode: Mode
   status: 'stopped' | 'starting' | 'running' | 'backing_off' | 'error' | 'skipped_remote_active'
   auto_start: boolean
@@ -66,7 +67,12 @@ export type Runner = {
   restart_count: number
   last_error: string
 }
-export type Connections = { connectors: Connector[]; active_connection_count: number }
+export type Connections = {
+  connections_unknown?: boolean
+  connections_warning?: string
+  connectors: Connector[]
+  active_connection_count: number
+}
 export type Tunnel = Connections & {
   id: string
   name: string
@@ -118,9 +124,9 @@ export type Config = {
   raw_config_redacted: object
 }
 export type Patch = {
-  service: string
-  origin_request_patch: Partial<Options>
-  clear_origin_request_fields: (keyof Options)[]
+  service?: string
+  origin_request_patch?: Partial<Options>
+  clear_origin_request_fields?: (keyof Options)[]
 }
 export type Operation =
   | { kind: 'initialize_empty' }
@@ -130,7 +136,7 @@ export type Operation =
   | ((
       | { kind: 'update_rule'; index: number; insert_at?: number }
       | { kind: 'add_rule'; insert_at: number }
-    ) & { rule: Patch & { hostname: string; path: string } })
+    ) & { rule: Patch & { hostname?: string; path?: string } })
 export type Diff = {
   has_changes: boolean
   summary: string
@@ -149,8 +155,8 @@ export type Conflict = {
   base_config_hash: string
   remote_config_hash: string
   latest_config_state?: Config
-  base_version: number
-  remote_version: number
+  base_version: number | null
+  remote_version: number | null
   remote_drift_diff: Diff | null
   proposed_vs_remote_diff?: Diff
 }
@@ -167,7 +173,7 @@ export type Backup = {
   tunnel_id: string
   config_hash: string
   id: number
-  remote_version: number
+  remote_version: number | null
   summary: string
   source: 'pre_update' | 'pre_rollback' | 'manual'
   actor: string
@@ -176,7 +182,8 @@ export type Backup = {
 }
 export type BackupPreview = {
   backup: Backup
-  backup_config_redacted: object
+  can_rollback: boolean
+  backup_config_redacted: object | null
   current_config_redacted: object
   current_version: number
   current_config_hash: string
@@ -209,6 +216,7 @@ export type DNSResult = {
   records: DNSRecord[]
 }
 export type LogEntry = {
+  boot_id: string
   seq: number
   timestamp: string
   stream: string

@@ -61,7 +61,10 @@ export function originPatch(form: FormData, origin?: Origin): Omit<Patch, 'servi
       [key]: type === 'boolean' ? raw === 'true' : type === 'number' ? Number(raw) : raw,
     })
   }
-  return { origin_request_patch, clear_origin_request_fields }
+  return {
+    ...(Object.keys(origin_request_patch).length ? { origin_request_patch } : {}),
+    ...(clear_origin_request_fields.length ? { clear_origin_request_fields } : {}),
+  }
 }
 export function probeOptions(origin: Origin) {
   return Object.fromEntries(

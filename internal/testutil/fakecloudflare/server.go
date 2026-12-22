@@ -25,15 +25,21 @@ type (
 )
 
 type Server struct {
-	mu      sync.Mutex
-	tunnels map[cf.Key]*tunnel
-	records map[string][]M
-	next    int
+	SlowConnections chan struct{}
+	mu              sync.Mutex
+	tunnels         map[cf.Key]*tunnel
+	records         map[string][]M
+	next            int
 }
 
 func New() *Server {
-	s := &Server{tunnels: map[cf.Key]*tunnel{}, records: map[string][]M{}, next: 10}
-	s.add("acc1", "tun1", "nas-prod", "cloudflare", true, M{
+	s := &Server{
+		SlowConnections: make(chan struct{}, 1),
+		tunnels:         map[cf.Key]*tunnel{},
+		records:         map[string][]M{},
+		next:            10,
+	}
+	s.add("11111111111111111111111111111111", "tun1", "nas-prod", "cloudflare", true, M{
 		"warp-routing": M{
 			"enabled": true,
 		},
@@ -54,9 +60,16 @@ func New() *Server {
 			{"hostname": "*", "service": "http_status:404", "catchExtra": true},
 		},
 	})
-	s.add("acc1", "tun2", "local-demo", "local", false, nil)
-	s.add("acc1", "tun3", "empty", "cloudflare", false, nil)
-	s.add("acc2", "tun4", "other", "cloudflare", false, M{"ingress": []M{{"service": "hello_world"}}})
+	s.add("11111111111111111111111111111111", "tun2", "local-demo", "local", false, nil)
+	s.add("11111111111111111111111111111111", "tun3", "empty", "cloudflare", false, nil)
+	s.add(
+		"22222222222222222222222222222222",
+		"tun4",
+		"other",
+		"cloudflare",
+		false,
+		M{"ingress": []M{{"service": "hello_world"}}},
+	)
 	s.records["z1"] = []M{
 		{"id": "r1", "type": "A", "name": "conflict.example.com", "content": "192.0.2.1", "proxied": false, "ttl": 60},
 		{
@@ -149,8 +162,6 @@ func page(w http.ResponseWriter, r *http.Request, rows []M) {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	path := strings.TrimPrefix(r.URL.Path, "/client/v4")
 	if path == "/healthz" {
 		ok(w, true)
@@ -158,6 +169,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	auth := r.Header.Get("Authorization")
 	token := strings.TrimPrefix(auth, "Bearer ")
+	if token == "slow-connections" && strings.HasSuffix(path, "/connections") {
+		select {
+		case s.SlowConnections <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(8 * time.Second):
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if auth == token || token == "" || token == "invalid" {
 		reject(w, 403)
 		return
@@ -178,7 +202,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ok(w, M{"status": "active", "id": "fake-token-id"})
 		return
 	case "/accounts":
-		items := []M{{"id": "acc1", "name": "Main"}, {"id": "acc2", "name": "Secondary"}}
+		items := []M{
+			{"id": "11111111111111111111111111111111", "name": "Main"},
+			{"id": "22222222222222222222222222222222", "name": "Secondary"},
+		}
 		if token == "empty-accounts" {
 			items = []M{}
 		}
@@ -187,9 +214,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/zones":
 		zones := []M{}
 		for i, name := range []string{"example.com", "sub.example.com", "example.net"} {
-			acct := "acc1"
+			acct := "11111111111111111111111111111111"
 			if i == 2 {
-				acct = "acc2"
+				acct = "22222222222222222222222222222222"
 			}
 			if a := r.URL.Query().Get("account.id"); a != "" && a != acct {
 				continue
@@ -250,7 +277,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 4 {
 		if r.Method == "DELETE" {
-			if t.Active {
+			if t.Active || token == "deny-delete" {
 				reject(w, 409)
 				return
 			}
@@ -261,6 +288,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch parts[4] {
 	case "token":
+		if token == "deny-token" {
+			reject(w, 403)
+			return
+		}
 		ok(w, Token(a, k.Tunnel))
 	case "connections":
 		if r.Method == "DELETE" {
@@ -293,9 +324,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(w, 404)
 			return
 		}
+		if r.Method == "GET" && t.Config == nil && t.Version == 0 && k.Tunnel != "tun3" {
+			ok(w, nil)
+			return
+		}
 		if r.Method == "PUT" {
 			t.Version++
 			t.Config = cf.Obj(body["config"])
+			if token == "normalize-write" {
+				t.Config["warp-routing"] = M{"enabled": false}
+				t.Version++
+			}
 			if token == "lost-write-response" {
 				reject(w, 502)
 				return
@@ -308,6 +347,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"created_at": t.Info["created_at"],
 		}
 		switch token {
+		case "empty-object":
+			result["config"] = M{}
+		case "empty-ingress":
+			result["config"] = M{"ingress": []M{}}
+		case "bad-empty":
+			result["version"] = 1
+			result["config"] = M{}
+		case "bad-null":
+			result["version"] = 1
+			result["config"] = nil
 		case "missing-config":
 			delete(result, "config")
 		case "deny-config":
@@ -372,5 +421,9 @@ func (s *Server) dns(w http.ResponseWriter, r *http.Request, z string, body M) {
 	s.next++
 	body["id"] = fmt.Sprint("r", s.next)
 	s.records[z] = append(s.records[z], body)
+	if name == "race.example.com" {
+		reject(w, 409)
+		return
+	}
 	ok(w, body)
 }

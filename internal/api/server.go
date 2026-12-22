@@ -180,6 +180,9 @@ func (s *Server) wrap(h handler) http.HandlerFunc {
 				resource, id = "profile", r.PathValue("id")
 			}
 			detail := M{"success": e == nil}
+			if warnings, ok := cf.Obj(out)["warnings"].([]string); ok && len(warnings) > 0 {
+				detail["warnings"] = warnings
+			}
 			if q.body["force_duplicate"] == true {
 				detail["force_duplicate"] = true
 			}

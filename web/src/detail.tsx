@@ -100,7 +100,13 @@ export default function TunnelDetail({ base, profileId, tunnels, zones }: Props)
             </span>
             ·
             <button className="link" onClick={() => show(true)}>
-              {connectorCount} 个连接器 · {t.active_connection_count} 个连接
+              {t.connections_unknown ? (
+                t.connections_warning
+              ) : (
+                <>
+                  {connectorCount} 个连接器 · {t.active_connection_count} 个连接
+                </>
+              )}
             </button>
             · {modes[runner.mode]}
           </div>

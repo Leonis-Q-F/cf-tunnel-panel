@@ -30,7 +30,7 @@ import {
   DropdownMenuItem,
   DropdownMenuGroup,
 } from '@/components/ui/dropdown-menu'
-import { api, client, encode, profilesPath, useAction, useGet } from './api'
+import { api, client, clearSession, encode, profilesPath, useAction, useGet } from './api'
 import { Brand, Btn, Choice, Failure, Loading, Modal, Notice, health, tones } from './shared'
 import { AuthForm } from './auth'
 import { Dashboard, CreateTunnel } from './dashboard'
@@ -224,8 +224,11 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
                 disabled={busy}
                 onSelect={() =>
                   void run(async () => {
-                    await api('/auth/logout', 'POST', {})
-                    await client.invalidateQueries({ queryKey: ['/auth/status'] })
+                    try {
+                      await api('/auth/logout', 'POST', {})
+                    } finally {
+                      clearSession()
+                    }
                   })
                 }
               >

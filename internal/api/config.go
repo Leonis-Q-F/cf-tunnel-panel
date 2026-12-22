@@ -3,7 +3,9 @@ package api
 import (
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 
 	"cf-tunnel-panel/internal/store"
 
@@ -16,7 +18,7 @@ func (s *Server) state(k cf.Key, c cf.Config) (M, error) {
 		if _, e := s.db.Exec("DELETE FROM snapshots WHERE expires<=unixepoch()"); e != nil {
 			return nil, e
 		}
-		e := s.db.QueryRow("SELECT id FROM snapshots WHERE user_id=1 AND account_id=? AND tunnel_id=? AND version=? AND hash=? AND expires>unixepoch()+3600", k.Account, k.Tunnel, *c.Version, c.Hash()).
+		e := s.db.QueryRow("SELECT id FROM snapshots WHERE user_id=1 AND account_id=? AND tunnel_id=? AND version IS ? AND hash=? AND expires>unixepoch()+3600", k.Account, k.Tunnel, c.Version, c.Hash()).
 			Scan(&id)
 		if e == nil {
 			return c.View(k, id, s.red), nil
@@ -31,7 +33,7 @@ func (s *Server) state(k cf.Key, c cf.Config) (M, error) {
 			id,
 			k.Account,
 			k.Tunnel,
-			*c.Version,
+			c.Version,
 			c.Hash(),
 			encrypted,
 		)
@@ -54,23 +56,23 @@ func (s *Server) readConfig(q *request) (any, error) {
 	return s.state(q.key, live)
 }
 
-func (s *Server) restore(scope, encrypted, hash string, version int) (cf.Config, error) {
+func (s *Server) restore(scope, encrypted, hash string, version *int) (cf.Config, error) {
 	raw, e := s.db.Read(scope, encrypted)
 	if e != nil {
 		return cf.Config{}, e
 	}
 	data, e := cf.Decode([]byte(raw))
-	c := cf.Config{Source: "cloudflare", Version: &version, Data: cf.Obj(data)}
+	c := cf.Config{Source: "cloudflare", Version: version, Uninitialized: version == nil, Data: cf.Obj(data)}
 	if e != nil || !c.Writable() || c.Hash() != hash {
 		return cf.Config{}, errors.New("配置快照损坏")
 	}
 	return c, nil
 }
 
-func (s *Server) baseline(q *request, version int, hash string, rollback bool) (cf.Config, error) {
+func (s *Server) baseline(q *request, version *int, hash string, rollback bool) (cf.Config, error) {
 	k := q.key
 	var id, encrypted string
-	query := "SELECT id,config_json FROM snapshots WHERE user_id=1 AND account_id=? AND tunnel_id=? AND version=? AND hash=? AND expires>unixepoch()"
+	query := "SELECT id,config_json FROM snapshots WHERE user_id=1 AND account_id=? AND tunnel_id=? AND version IS ? AND hash=? AND expires>unixepoch()"
 	args := []any{k.Account, k.Tunnel, version, hash}
 	if !rollback {
 		query += " AND id=?"
@@ -89,7 +91,7 @@ func (s *Server) backup(k cf.Key, c cf.Config, actor, summary, source string) (i
 		"INSERT INTO config_backups(account_id,tunnel_id,remote_version,config_hash,summary,source,actor,rule_count,created_at,config_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
 		k.Account,
 		k.Tunnel,
-		*c.Version,
+		c.Version,
 		c.Hash(),
 		s.red.Clean(summary),
 		source,
@@ -107,7 +109,7 @@ func (s *Server) backup(k cf.Key, c cf.Config, actor, summary, source string) (i
 type backup struct {
 	view            M
 	encrypted, hash string
-	version         int
+	version         *int
 }
 
 func scanBackup(row *sql.Rows, b *backup) error {
@@ -178,14 +180,14 @@ func (s *Server) previewBackup(q *request) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	if !live.Writable() {
+	if !live.Writable() || live.Empty() {
 		return nil, cf.Readonly()
 	}
 	if _, e = s.state(q.key, live); e != nil {
 		return nil, e
 	}
 	return M{
-		"backup":                  b,
+		"backup": b, "can_rollback": !target.Empty(),
 		"current_version":         live.Version,
 		"current_config_hash":     live.Hash(),
 		"diff":                    cf.Diff(live, target, s.red),
@@ -203,7 +205,13 @@ func (s *Server) mutate(q *request) (any, error) {
 	}
 	rollback := q.PathValue("backup") != ""
 	preview := !rollback && q.Method == "POST"
-	version, ok := cf.Integer(q.body["base_version"])
+	value, present := q.body["base_version"]
+	n, ok := cf.Integer(value)
+	version := &n
+	if present && value == nil && !rollback {
+		version = nil
+		ok = true
+	}
 	hash := cf.Str(q.body, "base_config_hash")
 	if !ok || len(hash) != 64 {
 		return nil, cf.Invalid("配置基线无效")
@@ -220,8 +228,14 @@ func (s *Server) mutate(q *request) (any, error) {
 	}
 	var next cf.Config
 	source, summary := "pre_update", cf.Str(q.body, "summary")
+	if rollback && base.Empty() {
+		return nil, cf.Readonly()
+	}
 	if rollback {
 		_, next, e = s.loadBackup(q)
+		if e == nil && next.Empty() {
+			return nil, cf.Invalid("初始化前的空配置仅供核对，无法回滚")
+		}
 		source, summary = "pre_rollback", cf.Str(q.body, "reason")
 	} else {
 		next, e = base.Edit(cf.Obj(q.body["operation"]))
@@ -230,19 +244,36 @@ func (s *Server) mutate(q *request) (any, error) {
 		return nil, e
 	}
 	ctx := q.Context()
+	diff := cf.Diff(base, next, s.red)
+	var id int64
+	var payload json.RawMessage
+	if !preview {
+		payload = cf.JSON(M{"config": next.Data})
+		id, e = s.backup(k, base, q.user, summary, source)
+		if e != nil {
+			return nil, e
+		}
+	}
 	live, e := c.Config(ctx, k)
+	liveHash := live.Hash()
+	conflict := e == nil && (!sameVersion(version, live.Version) || hash != liveHash)
+	if !preview && (e != nil || !live.Writable() || conflict) {
+		if _, err := s.db.Exec("DELETE FROM config_backups WHERE id=?", id); err != nil {
+			return nil, err
+		}
+	}
 	if e != nil {
 		return nil, e
 	}
 	if !live.Writable() {
 		return nil, cf.Readonly()
 	}
-	conflict := version != *live.Version || hash != live.Hash()
+
 	details := M{
 		"base_version":       version,
 		"remote_version":     live.Version,
 		"base_config_hash":   hash,
-		"remote_config_hash": live.Hash(),
+		"remote_config_hash": liveHash,
 		"remote_drift_diff":  nil,
 	}
 	if conflict {
@@ -262,7 +293,7 @@ func (s *Server) mutate(q *request) (any, error) {
 			}
 		}
 	}
-	diff := cf.Diff(base, next, s.red)
+
 	if preview {
 		warnings := []string{}
 		for _, v := range next.Rules() {
@@ -277,26 +308,35 @@ func (s *Server) mutate(q *request) (any, error) {
 		details["remote_config_redacted"] = cf.Safe(s.red, live.Data)
 		return details, nil
 	}
-	id, e := s.backup(k, live, q.user, summary, source)
-	if e != nil {
-		return nil, e
-	}
-	if e = c.Do(ctx, "PUT", k.Path()+"/configurations", M{"config": next.Data}, nil); e != nil {
+	if e = c.Do(ctx, "PUT", k.Path()+"/configurations", payload, nil); e != nil {
 		return nil, e
 	}
 	saved, e := c.Config(ctx, k)
 	if e != nil {
 		return nil, e
 	}
-	if !saved.Writable() || saved.Hash() != next.Hash() {
+	if !saved.Writable() || !next.SameRules(saved) {
 		return nil, cf.Upstream("写入后的配置与预期不符，请重新加载")
 	}
 	state, e := s.state(k, saved)
 	if e != nil {
 		return nil, e
 	}
-	if rollback {
-		return M{"rolled_back": true, "pre_rollback_backup_id": id, "new_config_state": state, "diff": diff}, nil
+	warnings := []string{}
+	if version != nil && saved.Version != nil && *saved.Version > *version+1 {
+		warnings = append(
+			warnings,
+			fmt.Sprintf("远端版本号跳跃（v%d -> v%d），提交间隙可能存在外部并发写入，可通过备份快照核对与回滚", *version, *saved.Version),
+		)
 	}
-	return M{"applied": true, "backup_id": id, "new_config_state": state, "diff": diff}, nil
+	result := M{"new_config_state": state, "diff": diff, "warnings": warnings}
+	if rollback {
+		result["rolled_back"] = true
+		result["pre_rollback_backup_id"] = id
+	} else {
+		result["applied"] = true
+		result["backup_id"] = id
+	}
+	return result, nil
 }
+func sameVersion(a, b *int) bool { return a == b || a != nil && b != nil && *a == *b }

@@ -66,8 +66,8 @@ export function AuthForm({ status }: { status: Auth }) {
                   autoComplete="off"
                 />
                 <p>
-                  请从 <code>docker logs 容器名</code> 的输出或 <code>${'{DATA_DIR}'}/setup.token</code>{' '}
-                  读取令牌。
+                  请用 <code>docker exec 容器名 cat /data/setup.token</code>{' '}
+                  或从宿主机挂载的数据目录读取一次性令牌。
                 </p>
               </>
             )}

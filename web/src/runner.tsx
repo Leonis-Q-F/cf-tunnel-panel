@@ -20,6 +20,7 @@ import {
 import type { Connections, Items, LogEntry, Runner } from './types'
 
 export function Remote({ data }: { data: Connections }) {
+  if (data.connections_unknown) return <Notice error>{data.connections_warning}</Notice>
   return (
     <Panel>
       <h2>活跃连接 · {data.active_connection_count}</h2>
@@ -81,26 +82,48 @@ function Logs({ path, onStatus }: { path: string; onStatus: (r: Runner) => void 
   const view = useRef<HTMLDivElement>(null)
   useEffect(() => {
     let active = true
-    const source = new EventSource(prefix + path + '/stream', { withCredentials: true })
-    source.onopen = () => connect('已连接')
-    source.onerror = () => connect(source.readyState === EventSource.CLOSED ? '已断开' : '重连中')
-    source.addEventListener('status', (e) => onStatus(JSON.parse(e.data)))
+    const source = new EventSource(prefix + path + '/stream', {
+      withCredentials: true,
+    })
+    let generation = 0
+    let boot = ''
+    const merge = (id: string, items: LogEntry[]) => {
+      set((log) => {
+        const known = log[0]?.boot_id === id ? log : []
+        return Array.from(new Map([...known, ...items].map((l) => [l.seq, l])).values())
+          .sort((a, b) => a.seq - b.seq)
+          .slice(-1000)
+      })
+    }
+    source.onopen = () => {
+      connect('已连接')
+      const current = ++generation
+      boot = ''
+      void api<Items<LogEntry> & { boot_id: string }>(path + '?limit=1000', 'GET')
+        .then((data) => {
+          if (active && current === generation && (!boot || data.boot_id === boot))
+            merge(data.boot_id, data.items)
+        })
+        .catch(() => {
+          if (active) toast.error('无法读取历史日志')
+        })
+    }
+    source.onerror = () => {
+      connect(source.readyState === EventSource.CLOSED ? '已断开' : '重连中')
+      if (source.readyState === EventSource.CLOSED) void api(path + '?limit=1', 'GET').catch(() => {})
+    }
+    source.addEventListener('status', (e) => {
+      const status: Runner = JSON.parse(e.data)
+      if (boot !== status.boot_id) {
+        boot = status.boot_id
+        merge(boot, [])
+      }
+      onStatus(status)
+    })
     source.addEventListener('log', (e) => {
       const entry: LogEntry = JSON.parse(e.data)
-      set((log) => (log.some((l) => l.seq === entry.seq) ? log : [...log.slice(-999), entry]))
+      if (entry.boot_id === boot) merge(boot, [entry])
     })
-    void api<Items<LogEntry>>(path + '?limit=200', 'GET')
-      .then((data) => {
-        if (active)
-          set((log) =>
-            Array.from(new Map([...(data.items ?? []), ...log].map((l) => [l.seq, l])).values())
-              .sort((a, b) => a.seq - b.seq)
-              .slice(-1000),
-          )
-      })
-      .catch(() => {
-        if (active) toast.error('无法读取历史日志')
-      })
     return () => {
       active = false
       source.close()
@@ -211,6 +234,7 @@ export function Local({
           <p>{local ? '由面板管理本机 cloudflared 进程。' : '仅管理模式为默认设置，不启动本机进程。'}</p>
         </div>
         <Process runner={r} />
+        {data.connections_unknown && <Notice error>{data.connections_warning}</Notice>}
         {data.active_connection_count > 0 && (
           <Notice>远端已有活跃连接器，默认不重复启动。启用高可用多副本后，新连接器也会接收流量。</Notice>
         )}

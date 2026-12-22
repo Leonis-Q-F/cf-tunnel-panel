@@ -80,6 +80,15 @@ func roots(dir, path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+func failure(ctx context.Context, e error, stage string) error {
+	var n net.Error
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(e, context.DeadlineExceeded) ||
+		errors.As(e, &n) && n.Timeout() {
+		return errors.New(stage + "超时")
+	}
+	return errors.New(stage + "失败")
+}
+
 func connect(parent context.Context, c config.Config, out, o cf.M) error {
 	s := cf.Str(out, "service")
 	if s == "hello_world" {
@@ -117,11 +126,12 @@ func connect(parent context.Context, c config.Config, out, o cf.M) error {
 	defer cancel()
 	ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", u.Hostname())
 	if e != nil || len(ips) == 0 {
-		return errors.New("解析失败")
+		return failure(ctx, e, "DNS 解析")
 	}
 	for _, addr := range ips {
 		ip := addr.Unmap().WithZone("")
-		if ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.String() == "fd00:ec2::254" ||
+		if ip.String() == "100.100.100.200" || ip.IsLinkLocalUnicast() || ip.IsUnspecified() ||
+			ip.String() == "fd00:ec2::254" ||
 			!c.AllowLoopbackProbe && ip.IsLoopback() {
 			return errors.New("禁止访问该地址")
 		}
@@ -134,14 +144,16 @@ func connect(parent context.Context, c config.Config, out, o cf.M) error {
 	}()
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
+		var last error
 		for _, ip := range ips {
 			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+			last = err
 			if err == nil {
 				resolved.Store(ip.String())
 				return conn, nil
 			}
 		}
-		return nil, errors.New("连接失败")
+		return nil, failure(ctx, last, "连接")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		conn, e := dial(ctx, "", "")
@@ -172,7 +184,7 @@ func connect(parent context.Context, c config.Config, out, o cf.M) error {
 	}
 	resp, e := tr.RoundTrip(req)
 	if e != nil {
-		return errors.New("HTTP 连接或 TLS 握手失败")
+		return failure(ctx, e, "HTTP 响应或 TLS 握手")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	out["status_code"] = resp.StatusCode

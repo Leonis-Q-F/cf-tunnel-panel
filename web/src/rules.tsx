@@ -24,7 +24,7 @@ type Result = Probe['results'][number]
 function status(r?: Result) {
   if (!r) return 'none'
   if (r.reachable) return 'ok'
-  return /timeout|timed out|deadline|超时/i.test(r.error) ? 'timeout' : 'error'
+  return r.error.includes('超时') || /timeout|timed out|deadline/i.test(r.error) ? 'timeout' : 'error'
 }
 const filters = { '': '全部状态', ok: '正常', timeout: '超时', error: '异常', none: '未探测' }
 const services = [
@@ -245,7 +245,13 @@ export function Rules({ url, config, zones, results, probe, busy, reload }: Prop
           {filter || search ? '显示 ' + shown.length + ' / ' : '共 '}
           {rules.length} 条规则
         </span>
-        <code>{config.version == null ? '配置版本未知' : '配置版本 v' + config.version}</code>
+        <code>
+          {config.version == null
+            ? config.is_empty_config && !config.readonly
+              ? '配置尚未初始化'
+              : '配置版本未知'
+            : '配置版本 v' + config.version}
+        </code>
       </div>
       {!!config.top_level_unknown_fields?.length && (
         <details>

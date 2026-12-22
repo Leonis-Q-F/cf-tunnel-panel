@@ -3,6 +3,7 @@ package api_test
 import (
 	"bufio"
 	"bytes"
+	"database/sql"
 	"encoding/pem"
 	"fmt"
 	"net"
@@ -28,18 +29,26 @@ func TestRunnerAndStream(t *testing.T) {
 [ "$*" = "tunnel --no-autoupdate --metrics 127.0.0.1:0 run" ] || exit 2
 [ -z "$PANEL_MASTER_KEY" ] && [ -n "$TUNNEL_TOKEN" ] && [ "$NO_AUTOUPDATE" = true ] || exit 3
 echo run >> "%s"
-echo "TUNNEL_TOKEN=$TUNNEL_TOKEN Bearer hidden-key --token arg-token fake-api-secret eyJabcde"
-echo "ready" >&2
+echo "TUNNEL_TOKEN=$TUNNEL_TOKEN Bearer hidden-key --token arg-token fake-api-secret eyJabcdefghijklm.jwtpart.signature"
+echo 'Updated to new configuration {"ingress":[{"secret":"private-config-value","service":"https://admin:topsecret@10.0.0.1"}]}'
+echo '{"client_secret":"child-secret"}'
+echo 'https://admin:topsecret@10.0.0.1'
+echo "ready"
 exec sleep 45
 `
 	check(t, os.WriteFile(p.c.CloudflaredBinary, []byte(fmt.Sprintf(script, marker)), 0o700))
 	p.call("GET", "/system/info", nil, 200)
-	p.call("POST", profiles, M{"name": "bad", "api_token": fakecloudflare.Token("acc1", "tun1")}, 400)
+	p.call(
+		"POST",
+		profiles,
+		M{"name": "bad", "api_token": fakecloudflare.Token("11111111111111111111111111111111", "tun1")},
+		400,
+	)
 	equal(t, code(p.call("POST", path+"/start", nil, 409)), "MANAGE_ONLY_MODE")
 	if _, e := os.Stat(marker); !os.IsNotExist(e) {
 		t.Fatal("仅管理模式启动了进程")
 	}
-	for _, tok := range []string{fakecloudflare.Token("acc2", "tun1"), fakecloudflare.Token("acc1", "tun4"), "invalid"} {
+	for _, tok := range []string{fakecloudflare.Token("22222222222222222222222222222222", "tun1"), fakecloudflare.Token("11111111111111111111111111111111", "tun4"), "invalid"} {
 		equal(
 			t,
 			code(p.call("PUT", path, M{"mode": "manage_and_run", "tunnel_token": tok}, 422)),
@@ -61,13 +70,19 @@ exec sleep 45
 	var stream strings.Builder
 	for scan.Scan() {
 		stream.WriteString(scan.Text())
-		if strings.Contains(stream.String(), "ready") && strings.Contains(stream.String(), "REDACTED") {
+		if strings.Contains(stream.String(), "ready") && strings.Contains(stream.String(), "CONFIG_PAYLOAD_REDACTED") {
 			break
 		}
 	}
 	check(t, scan.Err())
 	logs := p.call("GET", path+"/logs", nil, 200)
-	for _, v := range []string{fakecloudflare.Token("acc1", "tun1"), "hidden-key", "arg-token", token, "eyJabcde"} {
+	boot := cf.Str(logs, "boot_id")
+	if boot == "" || !strings.Contains(stream.String(), boot) ||
+		!bytes.Contains(cf.JSON(logs), []byte("CONFIG_PAYLOAD_REDACTED")) {
+		t.Fatal("日志缺少启动标识或脱敏摘要")
+	}
+	equal(t, cf.Obj(started["runner"])["boot_id"], boot)
+	for _, v := range []string{fakecloudflare.Token("11111111111111111111111111111111", "tun1"), "hidden-key", "arg-token", token, "eyJabcde", "topsecret", "child-secret", "private-config-value"} {
 		if strings.Contains(stream.String(), v) || bytes.Contains(cf.JSON(logs), []byte(v)) {
 			t.Fatal("日志包含明文令牌")
 		}
@@ -155,9 +170,120 @@ func TestOriginProbes(t *testing.T) {
 		check(t, e)
 		check(t, conn.Close())
 	}
+	if !strings.Contains(cf.Str(probe("https://"+l.Addr().String(), M{"connect_timeout": 1}), "error"), "超时") {
+		t.Fatal("未识别 TLS 握手超时")
+	}
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	defer slow.Close()
+	if !strings.Contains(cf.Str(probe(slow.URL, M{"connect_timeout": 1}), "error"), "超时") {
+		t.Fatal("未识别 HTTP 响应超时")
+	}
+	all := p.call("POST", tunnel+"/probe", M{"probe_all_rules": true}, 200)
+	equal(t, len(cf.Array(all["results"])), 2)
 	equal(t, probe("hello_world", nil)["reachable"], true)
 	equal(t, probe("http_status:404", nil)["status_code"], 404)
-	for _, host := range []string{"169.254.169.254", "169.254.170.2", "[fd00:ec2::254]", "[::ffff:169.254.169.254]"} {
+	for _, host := range []string{"169.254.10.1", "100.100.100.200", "[fe80::1]", "[febf::ff]", "169.254.169.254", "169.254.170.2", "[fd00:ec2::254]", "[::ffff:169.254.169.254]"} {
 		equal(t, probe("http://"+host, nil)["error"], "禁止访问该地址")
+	}
+}
+
+func TestDeletePreservesProcessOnFailure(t *testing.T) {
+	p := newPanel(t, true)
+	check(t, os.WriteFile(p.c.CloudflaredBinary, []byte("#!/bin/sh\nexec sleep 40\n"), 0o700))
+	path := tunnel + "/runner"
+	p.call("PUT", path, M{"mode": "manage_and_run", "fetch_token_from_cf": true, "auto_start": true}, 200)
+	started := p.call("POST", path+"/start", M{"force_duplicate": true}, 200)
+	equal(t, code(p.call("DELETE", tunnel, nil, 409)), "REMOTE_CONNECTOR_ACTIVE")
+	equal(t, p.call("GET", tunnel, nil, 200)["runner"], started["runner"])
+	p.call("PUT", profiles+"/"+p.id, M{"api_token": "deny-delete"}, 200)
+	p.call("DELETE", tunnel+"?cleanup_connections=true", nil, 502)
+	equal(t, p.call("GET", tunnel, nil, 200)["runner"], started["runner"])
+	p.call("PUT", profiles+"/"+p.id, M{"api_token": token}, 200)
+	equal(t, p.call("DELETE", tunnel, nil, 200)["stopped_local_runner"], true)
+	info := p.call("GET", "/system/info", nil, 200)
+	equal(t, info["active_local_runners"], 0)
+	equal(t, info["total_configured_runners"], 0)
+}
+
+func TestProfileBindingAndBootSequence(t *testing.T) {
+	p := newPanel(t, true)
+	path := tunnels + "/tun3/runner"
+	marker := filepath.Join(p.c.DataDir, "crashed")
+	script := "#!/bin/sh\necho started\nif [ ! -f " + marker + " ];then touch " + marker + ";exit 1;fi\nexec sleep 40\n"
+	check(t, os.WriteFile(p.c.CloudflaredBinary, []byte(script), 0o700))
+	p.call("PUT", path, M{"mode": "manage_and_run", "fetch_token_from_cf": true, "auto_start": true}, 200)
+	p.close()
+	db, e := sql.Open("sqlite", filepath.Join(p.c.DataDir, "panel.db"))
+	check(t, e)
+	_, e = db.Exec("ALTER TABLE tunnel_runners DROP COLUMN profile_id")
+	check(t, e)
+	check(t, db.Close())
+	wait := func(n int) string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			logs := p.call("GET", path+"/logs", nil, 200)
+			items := cf.Array(logs["items"])
+			if len(items) == n {
+				for i, v := range items {
+					equal(t, cf.Obj(v)["seq"], i+1)
+					equal(t, cf.Obj(v)["boot_id"], logs["boot_id"])
+				}
+				return cf.Str(logs, "boot_id")
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatal("未收到自启日志")
+		return ""
+	}
+	p.restart()
+	first := wait(1)
+	other := p.call("POST", profiles, M{"name": "other", "api_token": "no-connections", "set_active": true}, 201)
+	equal(t, wait(2), first)
+	p.restart()
+	second := wait(1)
+	if first == "" || second == "" || first == second {
+		t.Fatal("重启时未重置启动标识")
+	}
+	equal(t, p.call("GET", "/system/info", nil, 200)["active_local_runners"], 1)
+	p.call("PUT", profiles+"/"+cf.Str(cf.Obj(other["profile"]), "id"), M{"api_token": "fallback"}, 200)
+	p.call("DELETE", profiles+"/"+p.id, nil, 200)
+	p.restart()
+	if wait(1) == second {
+		t.Fatal("凭据回退后启动标识未变")
+	}
+}
+
+func TestCancelAutoStartAndReadState(t *testing.T) {
+	p := newPanel(t, true)
+	path := tunnels + "/tun3/runner"
+	p.call("PUT", path, M{"mode": "manage_and_run", "fetch_token_from_cf": true, "auto_start": true}, 200)
+	p.call("PUT", profiles+"/"+p.id, M{"api_token": "slow-connections"}, 200)
+	p.restart()
+	select {
+	case <-p.slow:
+	case <-time.After(5 * time.Second):
+		t.Fatal("未进入远端连接检查")
+	}
+	start := time.Now()
+	for {
+		resp, e := p.client.Get(p.base + path + "/logs/stream")
+		check(t, e)
+		scan := bufio.NewScanner(resp.Body)
+		scan.Scan()
+		scan.Scan()
+		check(t, resp.Body.Close())
+		if strings.Contains(scan.Text(), "starting") {
+			break
+		}
+		if time.Since(start) > time.Second {
+			t.Fatal("启动期间读取状态超时")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	equal(t, p.call("GET", "/system/info", nil, 200)["active_local_runners"], 0)
+	p.close()
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("在途连接查询阻塞停机")
 	}
 }

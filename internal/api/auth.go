@@ -79,7 +79,7 @@ func (s *Server) bootstrap() error {
 	}
 	token := rand.Text()
 	if e = crypto.Exclusive(s.tokenFile(), token); e == nil {
-		fmt.Fprintln(os.Stderr, "setup.token", token)
+		fmt.Fprintf(os.Stderr, "首次启动一次性初始化令牌已写入 %s（权限 0600），请从宿主机数据目录或 docker exec 读取。\n", s.tokenFile())
 	} else if !os.IsExist(e) {
 		return e
 	}

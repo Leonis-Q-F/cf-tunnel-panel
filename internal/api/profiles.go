@@ -59,14 +59,18 @@ func (s *Server) profiles(q *request) (any, error) {
 	if v, ok := q.body["api_token"].(string); ok && v != "" {
 		p.Token = strings.TrimSpace(v)
 	}
-	if v, ok := q.body["default_account_id"].(string); ok {
-		p.Account = strings.TrimSpace(v)
+	if v, present := q.body["default_account_id"]; present {
+		account, ok := v.(string)
+		if !ok {
+			return nil, cf.Invalid("账号 ID 必须是字符串")
+		}
+		p.Account = account
 	}
 	if v, ok := q.body["set_active"].(bool); ok {
 		p.Active = v
 	}
 	if p.Name == "" || p.Token == "" || strings.ContainsAny(p.Token, " \r\n\t") ||
-		p.Account != "" && !cf.Valid(p.Account) {
+		p.Account != "" && (!cf.ValidAccount(p.Account) || p.Account == p.Token || s.red.Known(p.Account)) {
 		return nil, cf.Invalid("凭据或账号无效")
 	}
 	if _, ok := runner.TokenIdentity(p.Token); ok {
@@ -86,7 +90,9 @@ func (s *Server) client(id string) (*cf.Client, string, error) {
 	if e != nil {
 		return nil, "", e
 	}
-	return cf.New(s.cfg.CloudflareAPIBaseURL, p.Token, s.red), p.Account, nil
+	client := cf.New(s.cfg.CloudflareAPIBaseURL, p.Token, s.red)
+	client.ProfileID = p.ID
+	return client, p.Account, nil
 }
 
 func (s *Server) accounts(q *request) (any, error) {

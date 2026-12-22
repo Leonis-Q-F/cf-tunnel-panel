@@ -222,6 +222,8 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
               onSubmit={(e) => {
                 e.preventDefault()
                 const f = new FormData(e.currentTarget)
+                if (value(f, 'account') && value(f, 'account') === value(f, 'token'))
+                  return toast.error('请将账号 ID 与 API Token 填入各自的字段。')
                 void run(() =>
                   save(p ? url(p) : profilesPath, p ? 'PUT' : 'POST', {
                     name: value(f, 'name'),
@@ -245,7 +247,9 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
                 name="account"
                 label="默认账号 ID（可选）"
                 defaultValue={p?.default_account_id}
-                placeholder="缺少账号读取权限时使用"
+                pattern="[0-9a-fA-F]{32}"
+                title="请输入 32 位十六进制账号 ID"
+                placeholder="32 位十六进制账号 ID"
               />
               {!p?.is_active && (
                 <Check name="active" defaultChecked={!p}>

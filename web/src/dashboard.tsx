@@ -46,7 +46,11 @@ export function CreateTunnel({ base, close }: { base: string; close: () => void 
           e.preventDefault()
           const f = new FormData(e.currentTarget)
           void run(async () => {
-            const result = await api<{ tunnel: Tunnel; tunnel_token_saved: boolean }>(base, 'POST', {
+            const result = await api<{
+              tunnel: Tunnel
+              tunnel_token_saved: boolean
+              warnings: string[]
+            }>(base, 'POST', {
               name: value(f, 'name'),
               mode: local ? 'manage_and_run' : 'manage_only',
               auto_start: f.has('auto'),
@@ -55,7 +59,9 @@ export function CreateTunnel({ base, close }: { base: string; close: () => void 
             close()
             void refresh()
             navigate('/tunnels/' + encode(result.tunnel.id))
-            if (local && !result.tunnel_token_saved) toast.warning('请在本机连接器中配置 Tunnel Token')
+            if (result.warnings?.length) toast.warning(result.warnings.join(' '))
+            else if (local && !result.tunnel_token_saved)
+              toast.warning('请在本机连接器中配置 Tunnel Token')
           })
         }}
       >
@@ -87,8 +93,10 @@ function DeleteTunnel({ tunnel, base, close }: { tunnel: Tunnel; base: string; c
       <code>{tunnel.id}</code>
       <Notice error>
         将永久删除此隧道并停止本机连接器。
-        {tunnel.active_connection_count > 0 &&
-          '当前有 ' + tunnel.active_connection_count + ' 个活跃连接，删除会中断服务。'}
+        {tunnel.connections_unknown
+          ? tunnel.connections_warning
+          : tunnel.active_connection_count > 0 &&
+            '当前有 ' + tunnel.active_connection_count + ' 个活跃连接，删除会中断服务。'}
       </Notice>
       <Check checked={cleanup} onChange={(e) => set(e.target.checked)}>
         同时清理远端连接（会断开现有连接器）
@@ -373,7 +381,9 @@ export function Dashboard({
                       <td>
                         <Health status={t.status} />
                       </td>
-                      <td>{t.active_connection_count}</td>
+                      <td>
+                        {t.connections_unknown ? t.connections_warning : t.active_connection_count}
+                      </td>
                       {!overview && (
                         <td>
                           <Tag>{sources[t.config_src]}</Tag>

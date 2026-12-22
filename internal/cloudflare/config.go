@@ -68,8 +68,10 @@ func value(d *json.Decoder, depth int) (any, error) {
 }
 
 var (
-	sensitive = regexp.MustCompile(`(?i)password|secret|token|authorization|credential|private.?key|api.?key|cookie`)
-	userinfo  = regexp.MustCompile(`(://)[^/@\s]+@`)
+	sensitive = regexp.MustCompile(
+		`(?i)password|passwd|access.?key|secret|token|authorization|credential|private.?key|api.?key|cookie`,
+	)
+	userinfo = regexp.MustCompile(`(://)[^/@\s]+@`)
 )
 
 func Safe(r *crypto.Redactor, v any) any {
@@ -98,6 +100,8 @@ func Safe(r *crypto.Redactor, v any) any {
 }
 
 type Config struct {
+	Uninitialized   bool
+	MissingBody     bool
 	move            *[2]int
 	editBase        string
 	editKind        string
@@ -115,10 +119,16 @@ func catch(m M) bool {
 }
 
 func (c Config) Writable() bool {
-	if c.Source != "cloudflare" || c.Version == nil || *c.Version < 0 {
+	if c.Source != "cloudflare" || c.MissingBody {
 		return false
 	}
-	if v := c.Data["ingress"]; v != nil && Array(v) == nil {
+	if c.Uninitialized {
+		return c.Version == nil && c.Data == nil
+	}
+	if c.Version == nil || *c.Version < 0 || c.Empty() && *c.Version != 0 {
+		return false
+	}
+	if v, exists := c.Data["ingress"]; exists && Array(v) == nil {
 		return false
 	}
 	for i, v := range c.Rules() {
@@ -151,23 +161,30 @@ func (c *Client) Config(ctx context.Context, k Key) (Config, error) {
 		}
 		return out, nil
 	}
-	var wire struct {
-		Source  string
-		Version *int
-		Created string          `json:"created_at"`
-		Data    json.RawMessage `json:"config"`
-	}
+	var wire map[string]json.RawMessage
 	if e = c.Do(ctx, "GET", k.Path()+"/configurations", nil, &wire); e != nil {
 		return out, e
 	}
-	out.Source, out.Version, out.Created = wire.Source, wire.Version, wire.Created
+	if wire == nil {
+		return Config{Source: "cloudflare", Uninitialized: true}, nil
+	}
+	if v := wire["source"]; v != nil && json.Unmarshal(v, &out.Source) != nil {
+		return out, Upstream("配置来源无效")
+	}
+	if v := wire["version"]; v != nil && json.Unmarshal(v, &out.Version) != nil {
+		return out, Upstream("配置版本无效")
+	}
+	if v := wire["created_at"]; v != nil && json.Unmarshal(v, &out.Created) != nil {
+		return out, Upstream("配置时间无效")
+	}
 	if out.Source != "local" && out.Source != "cloudflare" {
 		out.Source = "unknown"
 	}
-	if len(wire.Data) == 0 {
+	if len(wire["config"]) == 0 {
+		out.MissingBody = true
 		return out, nil
 	}
-	x, e := Decode(wire.Data)
+	x, e := Decode(wire["config"])
 	if e != nil || x != nil && Obj(x) == nil {
 		return out, Upstream("远端配置无效")
 	}
@@ -252,6 +269,9 @@ func (c Config) View(k Key, id string, r *crypto.Redactor) M {
 	reason := ""
 	if !c.Writable() {
 		reason = "隧道为本地托管，或远端配置来源、版本、规则无效"
+	}
+	if c.MissingBody {
+		reason = "上游未返回配置正文，已禁止写入"
 	}
 	return M{
 		"account_id":               k.Account,

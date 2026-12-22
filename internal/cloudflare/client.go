@@ -35,6 +35,10 @@ func Obj(v any) M              { m, _ := v.(M); return m }
 func Array(v any) []any        { a, _ := v.([]any); return a }
 func JSON(v any) []byte        { b, _ := json.Marshal(v); return b }
 
+var accountID = regexp.MustCompile("^[a-fA-F0-9]{32}$")
+
+func ValidAccount(s string) bool { return accountID.MatchString(s) }
+
 var validID = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
 
 func Valid(s string) bool { return validID.MatchString(s) }
@@ -45,6 +49,7 @@ func (k Key) Path() string { return "/accounts/" + k.Account + "/cfd_tunnel/" + 
 
 type Client struct {
 	base, token string
+	ProfileID   string
 	http        *http.Client
 	Red         *crypto.Redactor
 }
@@ -52,13 +57,12 @@ type Client struct {
 func New(base, token string, r *crypto.Redactor) *Client {
 	r.Add(token)
 	return &Client{
-		strings.TrimRight(base, "/"),
-		token,
-		&http.Client{
+		base: strings.TrimRight(base, "/"), token: token,
+		http: &http.Client{
 			Timeout:       15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		r,
+		Red: r,
 	}
 }
 
@@ -78,7 +82,9 @@ type envelope struct {
 
 func (c *Client) request(ctx context.Context, method, path string, body any) (envelope, error) {
 	var data []byte
-	if body != nil {
+	if raw, ok := body.(json.RawMessage); ok {
+		data = raw
+	} else if body != nil {
 		data = JSON(body)
 	}
 	var res envelope

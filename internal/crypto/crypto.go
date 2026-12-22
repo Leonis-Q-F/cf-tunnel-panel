@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"regexp"
@@ -121,9 +122,47 @@ func (r *Redactor) Add(values ...string) {
 
 const MaxLine = 16384
 
-var tokens = regexp.MustCompile(
-	`(?i)(?:bearer\s+|tunnel_token\s*=\s*|--token(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)|eyJ[\w/+_.=-]+`,
+var (
+	tokens = regexp.MustCompile(
+		`(?i:bearer\s+|tunnel_token\s*=\s*|--token(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)|\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?`,
+	)
+	encoded        = regexp.MustCompile(`\beyJ[A-Za-z0-9_/+-]{12,}={0,2}`)
+	payload        = regexp.MustCompile(`(?i)updated to new configuration|["']ingress["']\s*:\s*\[`)
+	sensitiveValue = regexp.MustCompile(
+		`(?i)["'](?:secret|password|passwd|token|api_?key|private_?key|authorization|access_?key|client_?secret)["']\s*:\s*`,
+	)
+	userinfo = regexp.MustCompile(`(://)[^/\s"']+@`)
 )
+
+func (r *Redactor) Known(value string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.secrets[value]
+}
+
+func maskEncoded(s string) string {
+	raw := strings.TrimRight(s, "=")
+	b, e := base64.RawStdEncoding.DecodeString(raw)
+	if e != nil {
+		b, e = base64.RawURLEncoding.DecodeString(raw)
+	}
+	var m map[string]any
+	if e == nil && json.Unmarshal(b, &m) == nil && m["a"] != nil && m["t"] != nil && m["s"] != nil {
+		return "[REDACTED]"
+	}
+	return s
+}
+
+func (r *Redactor) Log(line string) string {
+	plain := strings.ReplaceAll(line, `\"`, `"`)
+	if payload.MatchString(plain) {
+		return "Updated to new configuration [CONFIG_PAYLOAD_REDACTED]"
+	}
+	if sensitiveValue.MatchString(plain) {
+		return "[REDACTED]"
+	}
+	return r.Clean(line)
+}
 
 func (r *Redactor) Clean(s string) string {
 	if len(s) > MaxLine {
@@ -134,5 +173,7 @@ func (r *Redactor) Clean(s string) string {
 	for key := range r.secrets {
 		s = strings.ReplaceAll(s, key, "[REDACTED]")
 	}
-	return tokens.ReplaceAllString(s, "[REDACTED]")
+	s = userinfo.ReplaceAllString(s, "$1[REDACTED]@")
+	s = tokens.ReplaceAllString(s, "[REDACTED]")
+	return encoded.ReplaceAllStringFunc(s, maskEncoded)
 }

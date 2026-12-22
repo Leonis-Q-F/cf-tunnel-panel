@@ -149,8 +149,17 @@ func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) 
 		return nil, e
 	}
 	out := []M{}
+	seen := map[string]bool{}
 	for _, raw := range names {
 		name := normalize(raw)
+		key := name
+		if key == "" {
+			key = raw
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		id, zone := zoneFor(name, zones)
 		records := []M{}
 		status := "zone_not_found"
@@ -196,7 +205,9 @@ func (c *Client) CreateDNS(ctx context.Context, k Key, name, zone string) (M, er
 		return nil, Invalid("区域与域名不匹配")
 	}
 	switch v["status"] {
-	case "matched", "unproxied_match":
+	case "unproxied_match":
+		return nil, &Error{409, "DNS_CONFLICT", "已存在未代理的同目标 CNAME，请手动核对", v}
+	case "matched":
 		return M{"created": false, "already_matched": true, "record": v["records"].([]M)[0]}, nil
 	case "missing":
 		var rec M
@@ -209,7 +220,13 @@ func (c *Client) CreateDNS(ctx context.Context, k Key, name, zone string) (M, er
 		)
 		if e != nil {
 			fresh, err := c.Check(ctx, k, []string{name})
-			if err != nil || !strings.HasPrefix(Str(fresh[0], "status"), "conflict") {
+			if err != nil {
+				return nil, e
+			}
+			if fresh[0]["status"] == "matched" {
+				return M{"created": false, "already_matched": true, "record": fresh[0]["records"].([]M)[0]}, nil
+			}
+			if !strings.HasPrefix(Str(fresh[0], "status"), "conflict") && fresh[0]["status"] != "unproxied_match" {
 				return nil, e
 			}
 			v = fresh[0]

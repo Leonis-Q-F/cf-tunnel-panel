@@ -309,16 +309,6 @@ func (s *Server) mutate(q *request) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	if !saved.Writable() || !next.SameRules(saved) {
-		return nil, cf.Upstream("写入后的配置与预期不符，请重新加载")
-	}
-	if !next.RetainsTopLevel(saved) {
-		return nil, cf.Upstream("写入后远端丢失或改写了原有顶层配置，请核对远端与备份")
-	}
-	state, e := s.state(k, saved)
-	if e != nil {
-		return nil, e
-	}
 	warnings := []string{}
 	previous := 0
 	from := "未初始化"
@@ -327,10 +317,32 @@ func (s *Server) mutate(q *request) (any, error) {
 		from = fmt.Sprintf("v%d", previous)
 	}
 	if saved.Version != nil && *saved.Version > previous+1 {
+		advice := "可通过备份快照核对与回滚"
+		if base.Empty() {
+			advice = "初始空配置备份仅供核对，请刷新检查远端最新规则"
+		}
 		warnings = append(
 			warnings,
-			fmt.Sprintf("远端版本号跳跃（%s -> v%d），提交间隙可能存在外部并发写入，可通过备份快照核对与回滚", from, *saved.Version),
+			fmt.Sprintf("远端版本号跳跃（%s -> v%d），提交间隙可能存在外部并发写入，%s", from, *saved.Version, advice),
 		)
+	}
+	verificationError := func(message string) error {
+		return &cf.Error{
+			Status:  502,
+			Code:    "UPSTREAM_ERROR",
+			Message: message,
+			Details: M{"warnings": warnings, "base_version": version, "remote_version": saved.Version},
+		}
+	}
+	if !saved.Writable() || !next.SameRules(saved) {
+		return nil, verificationError("写入后的配置与预期不符，请重新加载")
+	}
+	if !next.RetainsTopLevel(saved) {
+		return nil, verificationError("写入后远端丢失或改写了原有顶层配置，请核对远端与备份")
+	}
+	state, e := s.state(k, saved)
+	if e != nil {
+		return nil, e
 	}
 	result := M{"new_config_state": state, "diff": diff, "warnings": warnings}
 	if rollback {

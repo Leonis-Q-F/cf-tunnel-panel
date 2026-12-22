@@ -9,9 +9,14 @@ import { Empty, EmptyTitle } from '@/components/ui/empty'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import type { Runner, Tunnel, Mode } from './types'
+import type { Config, Runner, Tunnel, Mode } from './types'
 import { cn } from './lib/utils'
 export { Input }
+export function hasProbeTargets(config: Config) {
+  if (config.rules.length > 0) return true
+  const service = config.catch_all?.service?.trim()
+  return !!service && service !== 'hello_world' && !service.startsWith('http_status:')
+}
 export function Btn({
   primary,
   danger,

@@ -138,7 +138,8 @@ var (
 	sensitiveValue = regexp.MustCompile(
 		`(?:["'][^"']*` + secretPattern + `[^"']*["']|[\w.-]*` + secretPattern + `[\w.-]*)\s*[:=]`,
 	)
-	userinfo = regexp.MustCompile(`(://)[^/\s"']+@`)
+	userinfo        = regexp.MustCompile(`://[^/\s"]+@`)
+	quotedSeparator = regexp.MustCompile(`'[,;|:]+'`)
 )
 
 func (r *Redactor) Known(value string) bool {
@@ -158,6 +159,18 @@ func maskEncoded(s string) string {
 		return "[REDACTED]"
 	}
 	return s
+}
+
+func maskUserinfo(s string) string {
+	end := len(s)
+	if sep := quotedSeparator.FindStringIndex(s); sep != nil {
+		end = sep[0]
+	}
+	at := strings.LastIndexByte(s[:end], '@')
+	if at < 0 {
+		return s
+	}
+	return "://[REDACTED]" + s[at:]
 }
 
 func (r *Redactor) Log(line string) string {
@@ -180,7 +193,7 @@ func (r *Redactor) Clean(s string) string {
 	for key := range r.secrets {
 		s = strings.ReplaceAll(s, key, "[REDACTED]")
 	}
-	s = userinfo.ReplaceAllString(s, "$1[REDACTED]@")
+	s = userinfo.ReplaceAllStringFunc(s, maskUserinfo)
 	s = tokens.ReplaceAllString(s, "[REDACTED]")
 	return encoded.ReplaceAllStringFunc(s, maskEncoded)
 }

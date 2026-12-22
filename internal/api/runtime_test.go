@@ -32,7 +32,7 @@ echo run >> "%s"
 echo "TUNNEL_TOKEN=$TUNNEL_TOKEN Bearer hidden-key --token arg-token fake-api-secret eyJabcdefghijklm.jwtpart.signature"
 echo 'Updated to new configuration {"ingress":[{"secret":"private-config-value","service":"https://admin:topsecret@10.0.0.1"}]}'
 echo '{"client_secret":"child-secret"}'
-echo 'https://admin:topsecret@10.0.0.1'
+echo "https://admin:topsecret@10.0.0.1 https://svc:pa'ss@origin.test 'https://a.com','user@b.com'"
 echo '{"access_token":"private-config-value"}'
 echo '{"cookie":"private-config-value"}'
 echo 'refresh_token=private-config-value set_cookie=child-secret'
@@ -85,6 +85,12 @@ exec sleep 45
 		t.Fatal("日志缺少启动标识或脱敏摘要")
 	}
 	equal(t, cf.Obj(started["runner"])["boot_id"], boot)
+	for _, output := range []string{stream.String(), string(cf.JSON(logs))} {
+		if strings.Contains(output, "pa'ss") || !strings.Contains(output, "https://[REDACTED]@origin.test") ||
+			!strings.Contains(output, "'https://a.com','user@b.com'") {
+			t.Fatal("日志 URL 凭据脱敏或引号边界错误")
+		}
+	}
 	for _, v := range []string{fakecloudflare.Token("11111111111111111111111111111111", "tun1"), "hidden-key", "arg-token", token, "eyJabcde", "topsecret", "child-secret", "private-config-value"} {
 		if strings.Contains(stream.String(), v) || bytes.Contains(cf.JSON(logs), []byte(v)) {
 			t.Fatal("日志包含明文令牌")

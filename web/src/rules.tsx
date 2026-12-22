@@ -17,7 +17,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react'
 import { Editor, type Target } from './editor'
-import { Blank, Btn, Choice, Json } from './shared'
+import { Blank, Btn, Choice, Json, hasProbeTargets } from './shared'
 import type { Config, Probe, Rule, Zone } from './types'
 import { probeOptions } from './origin'
 type Result = Probe['results'][number]
@@ -119,7 +119,7 @@ export function Rules({ url, config, zones, results, probe, busy, reload }: Prop
         </label>
         <div className="grow" />
         <Btn
-          disabled={busy || !rules.length}
+          disabled={busy || !hasProbeTargets(config)}
           onClick={() => probe({ probe_all_rules: true })}
           aria-label="探测全部源站"
           title="探测全部源站"

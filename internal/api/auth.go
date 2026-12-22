@@ -203,9 +203,11 @@ func (s *Server) login(q *request) (any, error) {
 }
 
 func (s *Server) logout(q *request) (any, error) {
-	_, e := s.db.Exec("DELETE FROM sessions WHERE id=?", q.session)
+	if _, e := s.db.Exec("DELETE FROM sessions WHERE id=?", q.session); e != nil {
+		return nil, e
+	}
 	s.cookie(q, "", time.Unix(1, 0))
-	return M{"ok": true}, e
+	return M{"ok": true}, nil
 }
 
 func (s *Server) password(q *request) (any, error) {

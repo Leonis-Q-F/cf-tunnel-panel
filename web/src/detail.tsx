@@ -23,6 +23,7 @@ import {
   RunnerTag,
   Tag,
   TextField,
+  hasProbeTargets,
   modes,
   sources,
   value,
@@ -240,7 +241,7 @@ function Probes({
               <h2 className="grow">源站连通性</h2>
               <Btn
                 primary
-                disabled={!config.rules.length || busy}
+                disabled={!hasProbeTargets(config) || busy}
                 onClick={() => probe({ probe_all_rules: true })}
               >
                 探测全部源站

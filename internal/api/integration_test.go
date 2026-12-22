@@ -192,6 +192,25 @@ func TestSetupAndSession(t *testing.T) {
 	equal(t, code(p.call("POST", "/auth/login", data, 429)), "RATE_LIMITED")
 }
 
+func TestLogoutDeleteFailure(t *testing.T) {
+	p := newPanel(t, true)
+	db, e := sql.Open("sqlite", filepath.Join(p.c.DataDir, "panel.db"))
+	check(t, e)
+	defer func() { check(t, db.Close()) }()
+	_, e = db.Exec(`CREATE TRIGGER reject_logout BEFORE DELETE ON sessions
+		BEGIN SELECT RAISE(ABORT, 'session deletion failed'); END`)
+	check(t, e)
+	req, e := http.NewRequest("POST", p.base+"/auth/logout", nil)
+	check(t, e)
+	req.Header.Set("X-CF-Panel-Request", "1")
+	resp, e := p.client.Do(req)
+	check(t, e)
+	defer func() { _ = resp.Body.Close() }()
+	equal(t, resp.StatusCode, 500)
+	equal(t, len(resp.Header.Values("Set-Cookie")), 0)
+	p.call("GET", "/audit", nil, 200)
+}
+
 func TestKey(t *testing.T) {
 	p := newPanel(t, true)
 	path := filepath.Join(p.c.DataDir, "master.key")
@@ -612,8 +631,26 @@ func TestTopLevelVerificationAndInitialJump(t *testing.T) {
 			path := tunnel + "/config"
 			state := p.call("GET", path, nil, 200)
 			result := p.call("PUT", path, mutation(state, M{"kind": "delete_rule", "index": 1}), 502)
+			equal(t, code(result), "UPSTREAM_ERROR")
 			if !strings.Contains(cf.Str(cf.Obj(result["error"]), "message"), "顶层") {
 				t.Fatal("未说明顶层配置差异")
+			}
+			details := cf.Obj(cf.Obj(result["error"])["details"])
+			equal(t, details["base_version"], 0)
+			audit := cf.Array(p.call("GET", "/audit?limit=1", nil, 200)["items"])
+			equal(t, len(audit), 1)
+			entry := cf.Obj(cf.Obj(audit[0])["detail"])
+			equal(t, entry["success"], false)
+			if key == "normalize-write" {
+				equal(t, details["remote_version"], 2)
+				if !strings.Contains(string(cf.JSON(details["warnings"])), "远端版本号跳跃（v0") {
+					t.Fatal("写后校验失败时未报告版本跳跃")
+				}
+				equal(t, entry["warnings"], details["warnings"])
+			} else {
+				equal(t, details["remote_version"], 1)
+				equal(t, details["warnings"], []string{})
+				equal(t, entry["warnings"], nil)
 			}
 			equal(t, len(cf.Array(p.call("GET", tunnel+"/backups", nil, 200)["items"])), 1)
 		})
@@ -626,8 +663,10 @@ func TestTopLevelVerificationAndInitialJump(t *testing.T) {
 	equal(t, state["version"], nil)
 	saved := p.call("PUT", path, mutation(state, M{"kind": "initialize_empty"}), 200)
 	for _, data := range []any{saved["warnings"], p.call("GET", "/audit", nil, 200)} {
-		if !bytes.Contains(cf.JSON(data), []byte("远端版本号跳跃")) {
-			t.Fatal("初始化版本跳跃缺少审计或告警")
+		warning := string(cf.JSON(data))
+		if !strings.Contains(warning, "远端版本号跳跃（未初始化") ||
+			!strings.Contains(warning, "仅供核对") || strings.Contains(warning, "回滚") {
+			t.Fatal("初始化版本跳跃应说明空配置备份仅供核对")
 		}
 	}
 }

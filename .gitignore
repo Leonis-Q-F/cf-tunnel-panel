@@ -17,3 +17,11 @@ master.key
 /.DS_Store
 /test-results/
 /playwright-report/
+setup.token
+*.log
+**/.DS_Store
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/

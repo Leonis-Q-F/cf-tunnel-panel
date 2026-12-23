@@ -10,8 +10,6 @@ import (
 	"strconv"
 	"strings"
 
-	"cf-tunnel-panel/internal/crypto"
-
 	"github.com/pmezard/go-difflib/difflib"
 )
 
@@ -283,7 +281,7 @@ func top(m M) M {
 	return out
 }
 
-func Diff(a, b Config, r *crypto.Redactor) M {
+func Diff(a, b Config, r cleaner) M {
 	before, after := Safe(r, a.Data), Safe(r, b.Data)
 	diff, _ := difflib.GetUnifiedDiffString(
 		difflib.UnifiedDiff{A: pretty(before), B: pretty(after), FromFile: "before", ToFile: "after", Context: 3},

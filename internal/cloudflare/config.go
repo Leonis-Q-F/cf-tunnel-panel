@@ -69,7 +69,11 @@ func value(d *json.Decoder, depth int) (any, error) {
 
 var userinfo = regexp.MustCompile(`(://)[^/@\s]+@`)
 
-func Safe(r *crypto.Redactor, v any) any {
+type cleaner interface {
+	Clean(string) string
+}
+
+func Safe(r cleaner, v any) any {
 	switch x := v.(type) {
 	case M:
 		out := M{}
@@ -227,7 +231,7 @@ func Origin(m M) M {
 	return out
 }
 
-func (c Config) View(k Key, id string, r *crypto.Redactor) M {
+func (c Config) View(k Key, id string, r cleaner) M {
 	data := Obj(Safe(r, c.Data))
 	rules := []M{}
 	var last M
@@ -275,7 +279,7 @@ func (c Config) View(k Key, id string, r *crypto.Redactor) M {
 		"readonly":                 !c.Writable(),
 		"readonly_reason":          reason,
 		"version":                  c.Version,
-		"created_at":               c.Created,
+		"created_at":               r.Clean(c.Created),
 		"config_hash":              c.Hash(),
 		"base_snapshot_id":         id,
 		"is_empty_config":          c.Empty(),

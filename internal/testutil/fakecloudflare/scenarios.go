@@ -28,6 +28,10 @@ func scenario(w http.ResponseWriter, r *http.Request, path, token string) bool {
 		ok(w, M{"id": "fake-token-id", "status": "active"})
 	case strings.HasPrefix(path, "/user/tokens/") || strings.HasPrefix(path, "/accounts/"+mainID+"/tokens/"):
 		policy(w, r, path, token)
+	case token == "echo-account" && path == "/accounts":
+		ok(w, []M{{"id": token}})
+	case token == "echo-text" && path == "/zones":
+		ok(w, []M{{"id": "z1", "name": "Bearer secret-leak", "status": "Bearer secret-leak", "account_id": mainID}})
 	case token == "fail-accounts" && path == "/accounts":
 		reject(w, 502)
 	case token == "many" && (path == "/accounts" || path == "/zones"):
@@ -48,6 +52,11 @@ func scenario(w http.ResponseWriter, r *http.Request, path, token string) bool {
 		ok(w, []M{{"tun_type": "warp_connector", "name": "policy-secret"}, {"tun_type": "cfd_tunnel"}})
 	case strings.HasSuffix(path, "/cfd_tunnel"):
 		switch token {
+		case "echo-text":
+			ok(w, []M{{
+				"id": "tun1", "status": "Bearer secret-leak", "config_src": "Bearer secret-leak",
+				"name": "Bearer secret-leak", "created_at": "Bearer secret-leak",
+			}})
 		case "mixed-page":
 			invalid := M{"id": "../bad", "name": "policy-secret"}
 			rows := []M{invalid, invalid, {"id": "tun1"}}
@@ -71,8 +80,12 @@ func scenario(w http.ResponseWriter, r *http.Request, path, token string) bool {
 					},
 				},
 			)
-		case "null-list":
-			ok(w, nil)
+		case "null-list", "null-inconsistent":
+			total := 0
+			if token == "null-inconsistent" {
+				total = 1
+			}
+			send(w, 200, M{"success": true, "result": nil, "result_info": M{"count": total, "total_count": total}})
 		case "warp":
 			ok(w, []M{})
 		case "no-tunnels":
@@ -82,6 +95,8 @@ func scenario(w http.ResponseWriter, r *http.Request, path, token string) bool {
 		}
 	case strings.HasSuffix(path, "/connections"):
 		switch token {
+		case "echo-text":
+			ok(w, []M{{"id": token, "version": "Bearer secret-leak", "conns": []M{{"id": "Bearer secret-leak"}}}})
 		case "failed-connections":
 			reject(w, 502)
 		case "null-connections":
@@ -112,16 +127,28 @@ func policy(w http.ResponseWriter, r *http.Request, path, token string) {
 	}
 	restriction := M{"key": "scope", "value": "restricted"}
 	if strings.HasSuffix(path, "/permission_groups") {
+		accountScope := []string{"com.cloudflare.api.account"}
+		zoneScope := []string{"com.cloudflare.api.account.zone"}
 		groups := []M{
-			{"id": "tw", "name": "Cloudflare One Connector: cloudflared Write"},
-			{"id": "dw", "name": "DNS Write"},
-			{"id": "tr", "name": "Cloudflare Tunnel Read"},
-			{"id": "dr", "name": "DNS Read"},
+			{"id": "tw", "name": "Cloudflare One Connector: cloudflared Write", "scopes": accountScope},
+			{"id": "dw", "name": "DNS Write", "scopes": zoneScope},
+			{"id": "tr", "name": "Cloudflare Tunnel Read", "scopes": accountScope},
+			{"id": "dr", "name": "DNS Read", "scopes": zoneScope},
 			{"id": "user", "name": "API Tokens Read", "scopes": []string{"com.cloudflare.api.user"}},
-			{"id": "settings", "name": "Account Settings Read"},
-			{"id": "account-token", "name": "Account API Tokens Read"},
-			{"id": "zone", "name": "Zone Read"},
-			{"id": "unrelated", "name": "Other DNS Write"},
+			{"id": "settings", "name": "Account Settings Read", "scopes": accountScope},
+			{"id": "account-token", "name": "Account API Tokens Read", "scopes": accountScope},
+			{"id": "zone", "name": "Zone Read", "scopes": zoneScope},
+			{"id": "unrelated", "name": "Other DNS Write", "scopes": zoneScope},
+		}
+		for i, feature := range []string{"tunnel", "dns"} {
+			switch token {
+			case feature + "-user-scope":
+				groups[i]["scopes"] = []string{"com.cloudflare.api.user"}
+			case feature + "-empty-scope":
+				groups[i]["scopes"] = []string{}
+			case feature + "-unknown-scope":
+				groups[i]["scopes"] = []string{"com.cloudflare.api.unknown"}
+			}
 		}
 		switch token {
 		case "catalog-tunnel-meta":
@@ -141,6 +168,8 @@ func policy(w http.ResponseWriter, r *http.Request, path, token string) {
 	detail := M{"id": "fake-token-id", "status": "active", "secret": "policy-secret"}
 	switch token {
 	case "account-token", "allow", "many", "no-groups", "catalog-tunnel-meta", "catalog-dns-meta", "catalog-extra":
+	case "tunnel-user-scope", "tunnel-empty-scope", "tunnel-unknown-scope",
+		"dns-user-scope", "dns-empty-scope", "dns-unknown-scope":
 	case "tunnel-meta":
 		tunnel["permission_groups"] = []M{{"id": "tw", "meta": restriction}}
 	case "dns-meta":

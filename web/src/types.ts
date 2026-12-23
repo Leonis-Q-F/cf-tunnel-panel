@@ -101,7 +101,7 @@ export type Tunnel = Connections & {
   id: string
   name: string
   account_id: string
-  status: 'healthy' | 'degraded' | 'down' | 'inactive'
+  status: 'healthy' | 'degraded' | 'down' | 'inactive' | 'unknown'
   config_src: 'cloudflare' | 'local' | 'unknown' | ''
   remote_config: boolean
   created_at?: string | null

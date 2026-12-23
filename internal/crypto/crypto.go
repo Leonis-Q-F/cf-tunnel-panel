@@ -167,6 +167,10 @@ func (r *Redactor) Known(value string) bool {
 	return r.secrets[value]
 }
 
+func (r *Redactor) IsSecret(s string) bool {
+	return r.Known(s) || tokens.MatchString(s) || encoded.MatchString(s) && maskEncoded(s) != s
+}
+
 func maskEncoded(s string) string {
 	raw := strings.TrimRight(s, "=")
 	b, e := base64.RawStdEncoding.DecodeString(raw)
@@ -231,9 +235,19 @@ func (r *Redactor) Log(line string) string {
 	return r.Clean(line)
 }
 
-func (r *Redactor) Clean(s string) string {
+func (r *Redactor) Clean(s string) string { return r.CleanWith(s) }
+
+func (r *Redactor) CleanWith(s string, extra ...string) string {
 	if len(s) > MaxLine {
 		return "[超长行已丢弃]"
+	}
+	s = maskUserinfo(s)
+	s = tokens.ReplaceAllString(s, "[REDACTED]")
+	s = encoded.ReplaceAllStringFunc(s, maskEncoded)
+	for _, token := range extra {
+		if token != "" {
+			s = strings.ReplaceAll(s, token, "[REDACTED]")
+		}
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -243,7 +257,5 @@ func (r *Redactor) Clean(s string) string {
 	for key := range r.secrets {
 		s = strings.ReplaceAll(s, key, "[REDACTED]")
 	}
-	s = maskUserinfo(s)
-	s = tokens.ReplaceAllString(s, "[REDACTED]")
-	return encoded.ReplaceAllStringFunc(s, maskEncoded)
+	return s
 }

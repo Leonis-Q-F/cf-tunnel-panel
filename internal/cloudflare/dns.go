@@ -10,18 +10,28 @@ import (
 )
 
 func Denied(e error) bool { var p *Error; return errors.As(e, &p) && p.Status == 403 }
+
+func (c *Client) accountRows(ctx context.Context) ([]M, error) {
+	rows, err := c.List(ctx, "/accounts", nil)
+	if err != nil {
+		return []M{}, err
+	}
+	for i, row := range rows {
+		id := Str(row, "id")
+		if !c.ValidID(id) {
+			return []M{}, Upstream("账号标识无效")
+		}
+		rows[i] = M{"id": id, "name": c.Clean(Str(row, "name"))}
+	}
+	return rows, nil
+}
+
 func (c *Client) Accounts(ctx context.Context, fallback string) ([]M, string, error) {
-	a, e := c.List(ctx, "/accounts", url.Values{})
+	a, e := c.accountRows(ctx)
 	if e != nil && !Denied(e) {
 		return nil, "", e
 	}
 	if len(a) > 0 {
-		for i, m := range a {
-			if !Valid(Str(m, "id")) {
-				return nil, "", Upstream("账号标识无效")
-			}
-			a[i] = M{"id": m["id"], "name": c.Red.Clean(Str(m, "name"))}
-		}
 		return a, "", nil
 	}
 	warning := "无可读账号，请设置默认账号 ID"
@@ -32,7 +42,18 @@ func (c *Client) Accounts(ctx context.Context, fallback string) ([]M, string, er
 }
 
 func (c *Client) Zones(ctx context.Context, account string) ([]M, error) {
+	rows, err := c.zoneRows(ctx, account)
+	for _, row := range rows {
+		row["name"] = c.Clean(Str(row, "name"))
+	}
+	return rows, err
+}
+
+func (c *Client) zoneRows(ctx context.Context, account string) ([]M, error) {
 	q := url.Values{}
+	if c.IsSecret(account) {
+		return nil, Invalid("账号标识无效")
+	}
 	if account != "" {
 		q.Set("account.id", account)
 	}
@@ -49,10 +70,21 @@ func (c *Client) Zones(ctx context.Context, account string) ([]M, error) {
 		if account != "" && id != account {
 			continue
 		}
-		out = append(
-			out,
-			M{"id": z["id"], "name": Str(z, "name"), "status": z["status"], "account_id": id},
+		zone := Str(z, "id")
+		if !c.ValidID(zone) || id != "" && !c.ValidID(id) {
+			return nil, Upstream("区域标识无效")
+		}
+		status := c.Enum(
+			Str(z, "status"),
+			"initializing",
+			"pending",
+			"active",
+			"moved",
+			"deleted",
+			"deactivated",
+			"read only",
 		)
+		out = append(out, M{"id": zone, "name": Str(z, "name"), "status": status, "account_id": id})
 	}
 	return out, nil
 }
@@ -84,13 +116,14 @@ func zoneFor(name string, zones []M) (string, string) {
 }
 
 func (c *Client) record(v M) M {
+	ttl, _ := Integer(v["ttl"])
 	return M{
-		"id":      v["id"],
-		"type":    v["type"],
-		"name":    c.Red.Clean(Str(v, "name")),
-		"content": c.Red.Clean(Str(v, "content")),
+		"id":      c.displayID(Str(v, "id")),
+		"type":    c.Clean(Str(v, "type")),
+		"name":    c.Clean(Str(v, "name")),
+		"content": c.Clean(Str(v, "content")),
 		"proxied": v["proxied"] == true,
-		"ttl":     v["ttl"],
+		"ttl":     ttl,
 	}
 }
 
@@ -144,7 +177,7 @@ var dnsMessages = map[string]string{
 }
 
 func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) {
-	zones, e := c.Zones(ctx, k.Account)
+	zones, e := c.zoneRows(ctx, k.Account)
 	if e != nil && !Denied(e) {
 		return nil, e
 	}
@@ -178,10 +211,10 @@ func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) 
 		out = append(
 			out,
 			M{
-				"hostname":            c.Red.Clean(raw),
-				"normalized_hostname": name,
+				"hostname":            c.Clean(raw),
+				"normalized_hostname": c.Clean(name),
 				"zone_id":             id,
-				"zone_name":           zone,
+				"zone_name":           c.Clean(zone),
 				"records":             records,
 				"can_create_cname":    status == "missing",
 				"status":              status,
@@ -215,7 +248,7 @@ func (c *Client) CreateDNS(ctx context.Context, k Key, name, zone string) (M, er
 			ctx,
 			"POST",
 			"/zones/"+Str(v, "zone_id")+"/dns_records",
-			M{"type": "CNAME", "name": v["normalized_hostname"], "content": target(k), "proxied": true, "ttl": 1},
+			M{"type": "CNAME", "name": normalize(name), "content": target(k), "proxied": true, "ttl": 1},
 			&rec,
 		)
 		if e != nil {

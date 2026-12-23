@@ -30,7 +30,7 @@ func lookup(ctx context.Context, c *cf.Client, k cf.Key) connections {
 	return connections{rows, err}
 }
 
-func (s *Server) summary(k cf.Key, t M, result connections) (M, string) {
+func (s *Server) summary(c *cf.Client, k cf.Key, t M, result connections) (M, string) {
 	conn, e := result.rows, result.err
 	warning := ""
 	if e != nil {
@@ -51,10 +51,11 @@ func (s *Server) summary(k cf.Key, t M, result connections) (M, string) {
 		"remote_config": t["config_src"] == "cloudflare" ||
 			cf.Str(t, "config_src") == "" && t["remote_config"] == true,
 	}
-	for _, field := range []string{"status", "config_src", "created_at", "conns_active_at", "conns_inactive_at"} {
-		m[field] = cf.Str(t, field)
+	m["status"] = c.Enum(cf.Str(t, "status"), "healthy", "degraded", "down", "inactive")
+	m["config_src"] = c.Enum(cf.Str(t, "config_src"), "cloudflare", "local", "")
+	for _, field := range []string{"name", "created_at", "conns_active_at", "conns_inactive_at"} {
+		m[field] = c.Clean(cf.Str(t, field))
 	}
-	m["name"] = s.red.Clean(cf.Str(t, "name"))
 	return m, warning
 }
 
@@ -122,7 +123,7 @@ func (s *Server) listTunnels(q *request, c *cf.Client, base, name string) (any, 
 	valid := []M{}
 	for _, t := range list.Items {
 		id := cf.Str(t, "id")
-		if !cf.Valid(id) {
+		if !c.ValidID(id) {
 			continue
 		}
 		keys = append(keys, cf.Key{Account: q.key.Account, Tunnel: id})
@@ -135,7 +136,7 @@ func (s *Server) listTunnels(q *request, c *cf.Client, base, name string) (any, 
 	results := loadConnections(q.Context(), c, keys)
 	unknown := false
 	for i, k := range keys {
-		m, w := s.summary(k, valid[i], results[i])
+		m, w := s.summary(c, k, valid[i], results[i])
 		items = append(items, m)
 		unknown = unknown || w != ""
 	}
@@ -150,7 +151,7 @@ func (s *Server) listTunnels(q *request, c *cf.Client, base, name string) (any, 
 		}
 	}
 	return M{
-		"items": items, "warnings": warnings, "profile_id": c.ProfileID, "profile_name": s.red.Clean(name),
+		"items": items, "warnings": warnings, "profile_id": c.ProfileID, "profile_name": c.Clean(name),
 		"account_id": q.key.Account, "list_complete": list.Complete, "other_tunnel_types_count": other,
 	}, nil
 }
@@ -176,10 +177,11 @@ func (s *Server) tunnels(q *request) (any, error) {
 	if e = c.Do(q.Context(), "POST", base, M{"name": name, "config_src": "cloudflare"}, &t); e != nil {
 		return nil, e
 	}
-	q.key.Tunnel = cf.Str(t, "id")
-	if !cf.Valid(q.key.Tunnel) {
+	id := cf.Str(t, "id")
+	if !c.ValidID(id) {
 		return nil, cf.Upstream("隧道 ID 无效")
 	}
+	q.key.Tunnel = id
 	save := q.body["save_tunnel_token"] == true
 	r := s.runners.Get(q.key)
 	_, e = r.Configure(q.Context(), c, M{"mode": mode, "auto_start": q.body["auto_start"], "fetch_token_from_cf": save})
@@ -187,7 +189,7 @@ func (s *Server) tunnels(q *request) (any, error) {
 	if e != nil {
 		warnings = append(warnings, "隧道已创建，本机连接器设置和 Tunnel Token 未保存，请检查权限后重新配置。")
 	}
-	m, _ := s.summary(q.key, t, lookup(q.Context(), c, q.key))
+	m, _ := s.summary(c, q.key, t, lookup(q.Context(), c, q.key))
 	q.status = 201
 	return M{"tunnel": m, "tunnel_token_saved": save && e == nil, "warnings": warnings}, nil
 }
@@ -210,7 +212,7 @@ func (s *Server) tunnel(q *request) (any, error) {
 	if cf.Str(t, "id") != k.Tunnel {
 		return nil, cf.Upstream("隧道 ID 不匹配")
 	}
-	m, _ := s.summary(k, t, lookup(ctx, c, k))
+	m, _ := s.summary(c, k, t, lookup(ctx, c, k))
 	var n int
 	if e = s.db.QueryRow("SELECT count(*) FROM config_backups WHERE account_id=? AND tunnel_id=?", k.Account, k.Tunnel).
 		Scan(&n); e != nil {
@@ -218,7 +220,7 @@ func (s *Server) tunnel(q *request) (any, error) {
 	}
 	state, e := s.configState(q, c)
 	if e != nil {
-		state = cf.Config{Source: "unknown"}.View(k, "", s.red)
+		state = cf.Config{Source: "unknown"}.View(k, "", c)
 	}
 	return M{"tunnel": m, "config_state": state, "runner": m["runner"], "backup_count": n}, nil
 }
@@ -293,7 +295,7 @@ func (s *Server) probe(q *request) (any, error) {
 		if v["is_catch_all"] == true {
 			result["is_catch_all"] = true
 		}
-		results = append(results, cf.Safe(s.red, result))
+		results = append(results, cf.Safe(c, result))
 	}
 	return M{"probe_location": "container", "note": "探测在面板运行环境中执行，localhost/127.0.0.1 指向容器自身。", "results": results}, nil
 }

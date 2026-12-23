@@ -137,31 +137,12 @@ func (p probes) combined(policies *policySet) permission {
 func (c *Client) discover(ctx context.Context, zones bool) ([]M, error) {
 	step, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	path := "/accounts"
-	if zones {
-		path = "/zones"
+	if !zones {
+		return c.accountRows(step)
 	}
-	rows, e := c.List(step, path, nil)
-	if e != nil {
-		return []M{}, e
-	}
-	for i, row := range rows {
-		id := Str(row, "id")
-		if !Valid(id) {
-			return []M{}, Upstream("资源标识无效")
-		}
-		m := M{"id": id, "name": c.Red.Clean(Str(row, "name"))}
-		if zones {
-			account := Str(Obj(row["account"]), "id")
-			if account == "" {
-				account = Str(row, "account_id")
-			}
-			if account != "" && !Valid(account) {
-				return []M{}, Upstream("区域账号无效")
-			}
-			m["account_id"], m["status"] = account, Str(row, "status")
-		}
-		rows[i] = m
+	rows, err := c.Zones(step, "")
+	if err != nil {
+		return []M{}, err
 	}
 	return rows, nil
 }
@@ -180,6 +161,9 @@ func candidates(items []M, first string) []resource {
 }
 
 func (c *Client) Verify(parent context.Context, account string) (M, error) {
+	if c.IsSecret(account) {
+		account = ""
+	}
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	step, stop := context.WithTimeout(ctx, 3*time.Second)
@@ -193,15 +177,8 @@ func (c *Client) Verify(parent context.Context, account string) (M, error) {
 	if e != nil {
 		return nil, e
 	}
-	id, status := Str(v, "id"), Str(v, "status")
-	if !Valid(id) {
-		id = ""
-	}
-	switch status {
-	case "active", "disabled", "expired", "inactive", "revoked":
-	default:
-		status = "unknown"
-	}
+	id := c.displayID(Str(v, "id"))
+	status := c.Enum(Str(v, "status"), "active", "disabled", "expired", "inactive", "revoked")
 	var accounts, zones []M
 	var a, z permission
 	var tunnels, dns probes

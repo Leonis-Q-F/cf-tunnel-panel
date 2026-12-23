@@ -1,11 +1,15 @@
 package api_test
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"cf-tunnel-panel/internal/crypto"
 
 	cf "cf-tunnel-panel/internal/cloudflare"
 )
@@ -130,6 +134,7 @@ func TestPermissions(t *testing.T) {
 		{"real-read", "readable", "readable", "read_only", "read_only"},
 		{"user-only", "readable", "readable", "read_only", "read_only"},
 		{"null-list", "readable", "readable", pending, pending},
+		{"null-inconsistent", "readable", "readable", "error", pending},
 		{"null-dns", "readable", "readable", pending, pending},
 		{"no-dns", "readable", "readable", pending, "denied"},
 		{"no-tunnels", "readable", "readable", "denied", pending},
@@ -190,6 +195,8 @@ func TestPermissions(t *testing.T) {
 		"unknown-group", "inactive", "disabled", "bad-id", "tunnel-meta", "dns-meta", "extra-constraint",
 		"catalog-tunnel-meta", "catalog-dns-meta", "catalog-extra", "empty-groups", "malformed-groups",
 		"unknown-resource", "malformed-condition",
+		"tunnel-user-scope", "tunnel-empty-scope", "tunnel-unknown-scope",
+		"dns-user-scope", "dns-empty-scope", "dns-unknown-scope",
 	} {
 		p.rotate(key)
 		v := p.call("POST", profiles+"/"+p.id+"/verify", nil, 200)
@@ -332,7 +339,7 @@ func TestProfileTokenDoesNotChangeResourceIDs(t *testing.T) {
 		equal(t, cf.Obj(v["capabilities"])["tunnels_readable"], true)
 	}
 	verify()
-	for _, key := range []string{"conn", "111", "fake", "z1", "tun"} {
+	for _, key := range []string{"conn", "111", "fake", "z", "tun"} {
 		p.call("PUT", path, M{"api_token": key}, 200)
 		verify()
 	}
@@ -340,4 +347,117 @@ func TestProfileTokenDoesNotChangeResourceIDs(t *testing.T) {
 	verify()
 	v := p.call("PUT", profiles+"/"+p.id, M{"name": "tun-conn-111-fake-z1"}, 200)
 	equal(t, cf.Obj(v["profile"])["name"], "tun-conn-111-fake-z1")
+}
+
+func TestProbeNullPagination(t *testing.T) {
+	p := newPanel(t, true)
+	client := cf.New(p.c.CloudflareAPIBaseURL, "null-inconsistent", &crypto.Redactor{})
+	_, err := client.ListPage(t.Context(), "/accounts/"+account+"/cfd_tunnel", nil, 1)
+	var upstream *cf.Error
+	if !errors.As(err, &upstream) || upstream.Status != 502 {
+		t.Fatal("空响应与分页计数不符时应返回上游错误")
+	}
+}
+
+func TestSecretIdentifiers(t *testing.T) {
+	p := newPanel(t, true)
+	verify := profiles + "/" + p.id + "/verify"
+	p.rotate("fake-token-id")
+	result := p.call("POST", verify, nil, 200)
+	equal(t, result["token_id"], "")
+	equal(t, result["policy_inspected"], false)
+	for _, permission := range cf.Array(result["permissions"])[2:] {
+		equal(t, cf.Obj(permission)["status"], "read_write_unconfirmed")
+	}
+	calls, _ := p.service.Requests()
+	for _, call := range calls {
+		if strings.Contains(call.Path, "fake-token-id") {
+			t.Fatal("令牌进入了策略查询路径")
+		}
+	}
+
+	p.rotate("echo-account")
+	p.call("GET", "/cloudflare/accounts", nil, 502)
+	equal(t, p.call("POST", verify, nil, 200)["accounts"], []M{})
+	p.rotate("real-write")
+	p.call("POST", profiles, M{"name": "other", "api_token": "z1", "set_active": false}, 201)
+	p.call("GET", "/cloudflare/zones", nil, 502)
+	equal(t, p.call("POST", verify, nil, 200)["zones"], []M{})
+	p.rotate("tun1")
+	rows := cf.Array(p.call("GET", tunnels, nil, 200)["items"])
+	equal(t, len(rows), 2)
+	p.call("GET", tunnel, nil, 400)
+	p.rotate("tun11")
+	p.call("POST", tunnels, M{"name": "test"}, 502)
+	calls, _ = p.service.Requests()
+	for _, call := range calls {
+		if strings.Contains(call.Path, "/echo-account/") || strings.Contains(call.Path, "/cfd_tunnel/tun1") {
+			t.Fatal("敏感资源标识进入了请求路径")
+		}
+	}
+}
+
+func TestSecretDisplayFields(t *testing.T) {
+	p := newPanel(t, true)
+	p.rotate("echo-text")
+	for _, result := range []M{
+		p.call("POST", profiles+"/"+p.id+"/verify", nil, 200),
+		p.call("GET", "/cloudflare/zones", nil, 200),
+		p.call("GET", tunnels, nil, 200),
+	} {
+		body := string(cf.JSON(result))
+		if strings.Contains(body, "secret-leak") || strings.Contains(body, "echo-text") {
+			t.Fatal("响应包含未脱敏的显示字段")
+		}
+		rows := cf.Array(result["items"])
+		if rows == nil {
+			rows = cf.Array(result["zones"])
+		}
+		equal(t, cf.Obj(rows[0])["status"], "unknown")
+	}
+}
+
+func TestInFlightProfileChanges(t *testing.T) {
+	for _, method := range []string{"PUT", "DELETE"} {
+		t.Run(method, func(t *testing.T) {
+			checkInFlightRedaction(t, method)
+		})
+	}
+}
+
+func checkInFlightRedaction(t *testing.T, method string) {
+	t.Helper()
+	p := newPanel(t, true)
+	const secret = "slow-connections"
+	p.call("POST", tunnels, M{"name": "prefix-" + secret}, 201)
+	p.rotate(secret)
+	done := make(chan struct{})
+	var body []byte
+	var err error
+	go func() {
+		defer close(done)
+		resp, e := p.client.Get(p.base + tunnels)
+		if e != nil {
+			err = e
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err = io.ReadAll(resp.Body)
+	}()
+	select {
+	case <-p.slow:
+	case <-time.After(5 * time.Second):
+		t.Fatal("未进入连接器查询")
+	}
+	if method == "PUT" {
+		p.rotate("real-write")
+	} else {
+		p.call("DELETE", profiles+"/"+p.id, nil, 200)
+	}
+	close(p.service.ReleaseConnections)
+	<-done
+	check(t, err)
+	if strings.Contains(string(body), secret) || !strings.Contains(string(body), "prefix-[REDACTED]") {
+		t.Fatal("在途响应未使用原凭据脱敏")
+	}
 }

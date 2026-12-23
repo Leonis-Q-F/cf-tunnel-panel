@@ -31,6 +31,20 @@ func unrestricted(v any) bool {
 	return v == nil || Obj(v) != nil && len(Obj(v)) == 0
 }
 
+func validScopes(group permissionGroup, scopes []any) bool {
+	if scopes == nil || group.feature != "" && len(scopes) == 0 {
+		return false
+	}
+	for _, item := range scopes {
+		scope, ok := item.(string)
+		if !ok || group.feature == "tunnels" && scope != "com.cloudflare.api.account" ||
+			group.feature == "dns" && scope != "com.cloudflare.api.account.zone" {
+			return false
+		}
+	}
+	return true
+}
+
 func plainGroup(m M, catalog bool) bool {
 	for k, v := range m {
 		switch k {
@@ -39,14 +53,8 @@ func plainGroup(m M, catalog bool) bool {
 				return false
 			}
 		case "scopes":
-			scopes := Array(v)
-			if !catalog || scopes == nil {
+			if !catalog || !validScopes(knownGroups[Str(m, "name")], Array(v)) {
 				return false
-			}
-			for _, item := range scopes {
-				if _, ok := item.(string); !ok {
-					return false
-				}
 			}
 		case "meta", "condition":
 			if !unrestricted(v) {

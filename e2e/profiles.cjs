@@ -146,6 +146,22 @@ test('凭据、权限验证与隧道工作区', async (t) => {
     await page.keyboard.press('Escape')
     await modal.waitFor({ state: 'hidden' })
   }
+  for (const [digit, tunnel] of [
+    ['2', 'other'],
+    ['1', 'nas-prod'],
+  ]) {
+    const account = digit.repeat(32)
+    await button(credential(other, '主账号'), '编辑').click()
+    await other.locator('[name=account]').fill(account)
+    await button(other, '保存凭据').click()
+    await text(other.locator('aside'), tunnel).waitFor()
+    assert.ok(!(await credential(page, '主账号').innerText()).includes(account))
+    await verify('主账号')
+    await text(modal, '使用中').waitFor()
+    await credential(page, '主账号').getByText(account, { exact: false }).waitFor()
+    await text(sidebar, tunnel).waitFor()
+    await close()
+  }
   await activate('备用账号')
   await checkAudit(page, () => verify('备用账号'), '验证凭据')
   await text(modal, '使用中').waitFor()

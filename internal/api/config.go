@@ -12,7 +12,7 @@ import (
 	cf "cf-tunnel-panel/internal/cloudflare"
 )
 
-func (s *Server) state(k cf.Key, c cf.Config) (M, error) {
+func (s *Server) state(k cf.Key, c cf.Config, client *cf.Client) (M, error) {
 	id := ""
 	if c.Writable() {
 		if _, e := s.db.Exec("DELETE FROM snapshots WHERE expires<=unixepoch()"); e != nil {
@@ -21,7 +21,7 @@ func (s *Server) state(k cf.Key, c cf.Config) (M, error) {
 		e := s.db.QueryRow("SELECT id FROM snapshots WHERE user_id=1 AND account_id=? AND tunnel_id=? AND version IS ? AND hash=? AND expires>unixepoch()+3600", k.Account, k.Tunnel, c.Version, c.Hash()).
 			Scan(&id)
 		if e == nil {
-			return c.View(k, id, s.red), nil
+			return c.View(k, id, client), nil
 		}
 		if !errors.Is(e, sql.ErrNoRows) {
 			return nil, e
@@ -41,7 +41,7 @@ func (s *Server) state(k cf.Key, c cf.Config) (M, error) {
 			return nil, e
 		}
 	}
-	return c.View(k, id, s.red), nil
+	return c.View(k, id, client), nil
 }
 
 func (s *Server) readConfig(q *request) (any, error) {
@@ -57,7 +57,7 @@ func (s *Server) configState(q *request, c *cf.Client) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	return s.state(q.key, live)
+	return s.state(q.key, live, c)
 }
 
 func (s *Server) restore(scope, encrypted, hash string, version *int) (cf.Config, error) {
@@ -97,7 +97,7 @@ func (s *Server) backup(k cf.Key, c cf.Config, actor, summary, source string) (i
 		k.Tunnel,
 		c.Version,
 		c.Hash(),
-		s.red.Clean(summary),
+		summary,
 		source,
 		actor,
 		max(0, len(c.Rules())-1),
@@ -187,16 +187,16 @@ func (s *Server) previewBackup(q *request) (any, error) {
 	if !live.Writable() || live.Empty() {
 		return nil, cf.Readonly()
 	}
-	if _, e = s.state(q.key, live); e != nil {
+	if _, e = s.state(q.key, live, c); e != nil {
 		return nil, e
 	}
 	return M{
 		"backup": b, "can_rollback": !target.Empty(),
 		"current_version":         live.Version,
 		"current_config_hash":     live.Hash(),
-		"diff":                    cf.Diff(live, target, s.red),
-		"backup_config_redacted":  cf.Safe(s.red, target.Data),
-		"current_config_redacted": cf.Safe(s.red, live.Data),
+		"diff":                    cf.Diff(live, target, c),
+		"backup_config_redacted":  cf.Safe(c, target.Data),
+		"current_config_redacted": cf.Safe(c, live.Data),
 	}, nil
 }
 
@@ -248,7 +248,7 @@ func (s *Server) mutate(q *request) (any, error) {
 		return nil, e
 	}
 	ctx := q.Context()
-	diff := cf.Diff(base, next, s.red)
+	diff := cf.Diff(base, next, c)
 	var payload json.RawMessage
 	if !preview {
 		payload = cf.JSON(M{"config": next.Data})
@@ -271,10 +271,10 @@ func (s *Server) mutate(q *request) (any, error) {
 		"remote_drift_diff":  nil,
 	}
 	if conflict {
-		details["remote_drift_diff"] = cf.Diff(base, live, s.red)
-		details["proposed_vs_remote_diff"] = cf.Diff(live, next, s.red)
+		details["remote_drift_diff"] = cf.Diff(base, live, c)
+		details["proposed_vs_remote_diff"] = cf.Diff(live, next, c)
 		if !preview {
-			latest, e := s.state(k, live)
+			latest, e := s.state(k, live, c)
 			if e != nil {
 				return nil, e
 			}
@@ -298,11 +298,11 @@ func (s *Server) mutate(q *request) (any, error) {
 		details["diff"] = diff
 		details["warnings"] = warnings
 		details["proposed_config_hash"] = next.Hash()
-		details["proposed_config_redacted"] = cf.Safe(s.red, next.Data)
-		details["remote_config_redacted"] = cf.Safe(s.red, live.Data)
+		details["proposed_config_redacted"] = cf.Safe(c, next.Data)
+		details["remote_config_redacted"] = cf.Safe(c, live.Data)
 		return details, nil
 	}
-	id, e := s.backup(k, live, q.user, summary, source)
+	id, e := s.backup(k, live, q.user, c.Clean(summary), source)
 	if e != nil {
 		return nil, e
 	}
@@ -344,7 +344,7 @@ func (s *Server) mutate(q *request) (any, error) {
 	if !next.RetainsTopLevel(saved) {
 		return nil, verificationError("写入后远端丢失或改写了原有顶层配置，请核对远端与备份")
 	}
-	state, e := s.state(k, saved)
+	state, e := s.state(k, saved, c)
 	if e != nil {
 		return nil, e
 	}

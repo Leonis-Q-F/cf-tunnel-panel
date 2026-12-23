@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,7 +52,7 @@ type Client struct {
 	base, token string
 	ProfileID   string
 	http        *http.Client
-	Red         *crypto.Redactor
+	red         *crypto.Redactor
 }
 
 func New(base, token string, r *crypto.Redactor) *Client {
@@ -61,8 +62,30 @@ func New(base, token string, r *crypto.Redactor) *Client {
 			Timeout:       15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		Red: r,
+		red: r,
 	}
+}
+
+func (c *Client) Clean(s string) string { return c.red.CleanWith(s, c.token) }
+
+func (c *Client) IsSecret(s string) bool {
+	return s != "" && (s == c.token || c.red.IsSecret(s))
+}
+
+func (c *Client) ValidID(id string) bool { return Valid(id) && !c.IsSecret(id) }
+
+func (c *Client) displayID(id string) string {
+	if !c.ValidID(id) {
+		return ""
+	}
+	return id
+}
+
+func (c *Client) Enum(value string, allowed ...string) string {
+	if slices.Contains(allowed, value) && !c.IsSecret(value) {
+		return value
+	}
+	return "unknown"
 }
 
 type envelope struct {
@@ -184,7 +207,7 @@ func (c *Client) ListPage(ctx context.Context, path string, q url.Values, perPag
 		return nil, e
 	}
 	if rows == nil {
-		return []M{}, nil
+		rows = []M{}
 	}
 	if len(rows) == 0 && (r.Info.Total > 0 || r.Info.Pages > 1) ||
 		r.Info.Count != nil && *r.Info.Count != len(rows) {
@@ -299,12 +322,12 @@ func (c *Client) Connections(ctx context.Context, k Key) ([]M, error) {
 			out = append(
 				out,
 				M{
-					"id":                   Str(v, "id"),
-					"client_id":            Str(r, "id"),
-					"client_version":       c.Red.Clean(Str(r, "version")),
-					"origin_ip":            c.Red.Clean(Str(v, "origin_ip")),
-					"colo_name":            c.Red.Clean(Str(v, "colo_name")),
-					"opened_at":            c.Red.Clean(Str(v, "opened_at")),
+					"id":                   c.displayID(Str(v, "id")),
+					"client_id":            c.displayID(Str(r, "id")),
+					"client_version":       c.Clean(Str(r, "version")),
+					"origin_ip":            c.Clean(Str(v, "origin_ip")),
+					"colo_name":            c.Clean(Str(v, "colo_name")),
+					"opened_at":            c.Clean(Str(v, "opened_at")),
 					"is_pending_reconnect": v["is_pending_reconnect"] == true,
 				},
 			)

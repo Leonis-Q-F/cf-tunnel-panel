@@ -76,10 +76,6 @@ export function useGet<T>(path: string, profileKey?: string, signal?: AbortSigna
 }
 
 const scoped = { predicate: (q: { queryKey: readonly unknown[] }) => !!q.queryKey[1] }
-export async function refreshWorkspace() {
-  await client.cancelQueries(scoped)
-  await client.invalidateQueries(scoped)
-}
 export async function reloadProfiles() {
   await client.cancelQueries(scoped)
   try {

@@ -9,7 +9,6 @@ import {
   profileAction,
   retryProfiles,
   reloadProfiles,
-  refreshWorkspace,
   useAction,
   useGet,
 } from './api'
@@ -245,12 +244,11 @@ export default function Settings({ profiles }: { profiles: UseQueryResult<Items<
                   show({ kind: '验证', profile, data })
                   const active = data.is_active ?? profile.is_active
                   if (
+                    active ||
                     active !== profile.is_active ||
                     (data.profile_id && data.profile_id !== activeId)
                   ) {
                     await reloadProfiles()
-                  } else if (active) {
-                    await refreshWorkspace()
                   }
                 })
               }

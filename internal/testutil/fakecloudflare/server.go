@@ -31,20 +31,22 @@ type (
 		requests     []Request
 		active, peak int
 
-		SlowConnections chan struct{}
-		mu              sync.Mutex
-		tunnels         map[cf.Key]*tunnel
-		records         map[string][]M
-		next            int
+		SlowConnections    chan struct{}
+		ReleaseConnections chan struct{}
+		mu                 sync.Mutex
+		tunnels            map[cf.Key]*tunnel
+		records            map[string][]M
+		next               int
 	}
 )
 
 func New() *Server {
 	s := &Server{
-		SlowConnections: make(chan struct{}, 1),
-		tunnels:         map[cf.Key]*tunnel{},
-		records:         map[string][]M{},
-		next:            10,
+		SlowConnections:    make(chan struct{}, 1),
+		ReleaseConnections: make(chan struct{}),
+		tunnels:            map[cf.Key]*tunnel{},
+		records:            map[string][]M{},
+		next:               10,
 	}
 	s.add("11111111111111111111111111111111", "tun1", "nas-prod", "cloudflare", true, M{
 		"warp-routing": M{
@@ -220,6 +222,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.ReleaseConnections:
 		case <-time.After(8 * time.Second):
 		}
 	}

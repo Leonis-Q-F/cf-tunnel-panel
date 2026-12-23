@@ -81,7 +81,7 @@ func (s *Server) profiles(q *request) (any, error) {
 		return nil, cf.Invalid("请使用 Cloudflare API 令牌")
 	}
 	p.Updated = time.Now().UTC().Format(time.RFC3339Nano)
-	p.Name = s.red.Clean(strings.ReplaceAll(p.Name, p.Token, "[REDACTED]"))
+	p.Name = s.red.CleanWith(p.Name, p.Token)
 	if e = s.db.Save(p); e != nil {
 		return nil, e
 	}
@@ -115,7 +115,11 @@ func (s *Server) resolve(q *request, write bool) (*cf.Client, store.Profile, err
 	if e != nil {
 		return nil, p, e
 	}
-	return s.client(p), p, nil
+	c := s.client(p)
+	if c.IsSecret(q.key.Account) || c.IsSecret(q.key.Tunnel) || c.IsSecret(p.Account) {
+		return nil, p, cf.Invalid("资源标识无效")
+	}
+	return c, p, nil
 }
 
 func (s *Server) client(p store.Profile) *cf.Client {
@@ -150,10 +154,11 @@ func (s *Server) verify(q *request) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	result, e := s.client(p).Verify(q.Context(), p.Account)
+	c := s.client(p)
+	result, e := c.Verify(q.Context(), p.Account)
 	if e != nil {
 		return nil, e
 	}
-	result["profile_id"], result["profile_name"], result["is_active"] = p.ID, s.red.Clean(p.Name), p.Active
+	result["profile_id"], result["profile_name"], result["is_active"] = p.ID, c.Clean(p.Name), p.Active
 	return result, nil
 }

@@ -185,7 +185,7 @@ docker compose exec panel cf-tunnel-panel -healthcheck
 | --- | --- | --- |
 | `PANEL_LISTEN_ADDR` | `:8080` | HTTP 监听地址，需与容器端口映射一致 |
 | `PANEL_DATA_DIR` | `/data` | 数据目录。未设置或为空时先读取 `DATA_DIR`，再回退至 `/data`。镜像已显式设置此变量。 |
-| `PANEL_CF_API_BASE_URL` | Cloudflare API v4（`/client/v4`） | API 基础地址。面板向此地址发送令牌，仅在受信任的隔离测试中修改。 |
+| `PANEL_CF_API_BASE_URL` | `https://api.cloudflare.com/client/v4` | API 基础地址。面板向此地址发送令牌，仅在受信任的隔离测试中修改。 |
 | `PANEL_CLOUDFLARED_BINARY` | `cloudflared` | 连接器命令名或可执行文件路径 |
 | `PANEL_CA_CERT_DIR` | 空 | 探测可读取的 CA 文件根目录，留空禁用自定义 CA 文件 |
 | `PANEL_MASTER_KEY` | 空 | 32 字节原值、对应的标准 Base64 或 64 位十六进制编码。留空使用 `master.key`（权限 `0600`）。 |

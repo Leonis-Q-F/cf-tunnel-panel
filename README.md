@@ -185,7 +185,7 @@ docker compose exec panel cf-tunnel-panel -healthcheck
 | --- | --- | --- |
 | `PANEL_LISTEN_ADDR` | `:8080` | HTTP listen address. Match the container port mapping. |
 | `PANEL_DATA_DIR` | `/data` | Data directory. Falls back to `DATA_DIR` when unset or empty, then `/data`. The image explicitly sets this variable. |
-| `PANEL_CF_API_BASE_URL` | Cloudflare API v4 (`/client/v4`) | API base URL. Tokens go to this endpoint. Override only for trusted isolated tests. |
+| `PANEL_CF_API_BASE_URL` | `https://api.cloudflare.com/client/v4` | API base URL. Tokens go to this endpoint. Override only for trusted isolated tests. |
 | `PANEL_CLOUDFLARED_BINARY` | `cloudflared` | Connector command or executable path |
 | `PANEL_CA_CERT_DIR` | Empty | Allowed CA file root for probes. Empty disables custom CA files. |
 | `PANEL_MASTER_KEY` | Empty | 32 raw bytes, standard Base64 of 32 bytes or 64 hex digits. Empty uses `master.key` (mode `0600`). |

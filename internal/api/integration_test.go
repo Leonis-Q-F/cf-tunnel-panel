@@ -35,6 +35,8 @@ const (
 )
 
 type panel struct {
+	service       *fakecloudflare.Server
+	expected      string
 	t             *testing.T
 	c             config.Config
 	base, url, id string
@@ -85,8 +87,8 @@ func newPanel(t *testing.T, bootstrap bool) *panel {
 	jar, e := cookiejar.New(nil)
 	check(t, e)
 	p := &panel{
-		slow: service.SlowConnections,
-		t:    t, close: closePanel,
+		service: service, slow: service.SlowConnections,
+		t: t, close: closePanel,
 		c:      c,
 		url:    web.URL,
 		base:   web.URL + "/api/v1",
@@ -131,6 +133,9 @@ func (p *panel) raw(method, url string, body []byte, csrf, origin string, want i
 	req, e := http.NewRequest(method, url, bytes.NewReader(body))
 	check(p.t, e)
 	req.Header.Set("X-CF-Panel-Request", csrf)
+	if p.expected != "" {
+		req.Header.Set("X-CF-Profile-ID", p.expected)
+	}
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Content-Type", "application/json")
 	if strings.HasPrefix(url, p.c.CloudflareAPIBaseURL) {
@@ -145,7 +150,7 @@ func (p *panel) raw(method, url string, body []byte, csrf, origin string, want i
 		p.t.Fatalf("%s %s 得到 %d，预期 %d，响应 %s", method, url, resp.StatusCode, want, b)
 	}
 	if strings.HasPrefix(url, p.base) &&
-		(bytes.Contains(b, []byte(token)) || bytes.Contains(b, []byte("private-config-value")) || bytes.Contains(b, []byte(fakecloudflare.Token("11111111111111111111111111111111", "tun1")))) {
+		(bytes.Contains(b, []byte("policy-secret")) || bytes.Contains(b, []byte(token)) || bytes.Contains(b, []byte("private-config-value")) || bytes.Contains(b, []byte(fakecloudflare.Token("11111111111111111111111111111111", "tun1")))) {
 		p.t.Fatal("响应包含明文凭据")
 	}
 	v, e := cf.Decode(b)

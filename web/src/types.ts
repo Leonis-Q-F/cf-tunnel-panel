@@ -35,7 +35,31 @@ export type Profile = Account & {
   updated_at: string
 }
 export type Zone = Account & { account_id: string; status: string }
+export type PermissionResult = {
+  feature: 'accounts' | 'zones' | 'tunnels' | 'dns'
+  label: string
+  required_access: 'read' | 'read_write'
+  status:
+    | 'readable'
+    | 'read_write'
+    | 'read_only'
+    | 'read_write_unconfirmed'
+    | 'partial'
+    | 'denied'
+    | 'untested'
+    | 'error'
+  read: 'allowed' | 'partial' | 'denied' | 'untested' | 'error'
+  write: 'not_required' | 'allowed' | 'partial' | 'denied' | 'unconfirmed' | 'untested'
+  scope: string
+  detail: string
+}
 export type Verification = {
+  profile_id?: string
+  profile_name?: string
+  is_active?: boolean
+  token_type?: 'user' | 'account'
+  policy_inspected?: boolean
+  permissions?: PermissionResult[]
   token_status: string
   token_id: string
   accounts: Account[]
@@ -78,12 +102,20 @@ export type Tunnel = Connections & {
   name: string
   account_id: string
   status: 'healthy' | 'degraded' | 'down' | 'inactive'
-  config_src: 'cloudflare' | 'local'
+  config_src: 'cloudflare' | 'local' | 'unknown' | ''
   remote_config: boolean
-  created_at: string
+  created_at?: string | null
   conns_active_at: string
   conns_inactive_at: string
-  runner: Runner
+  runner?: Runner | null
+}
+export type TunnelList = Items<Tunnel> & {
+  warnings: string[]
+  profile_id: string
+  profile_name: string
+  account_id: string
+  list_complete: boolean
+  other_tunnel_types_count: number
 }
 export type Detail = { tunnel: Tunnel; config_state: Config; runner: Runner; backup_count: number }
 export type Options = {
@@ -105,7 +137,12 @@ export type Origin = { [K in keyof Options]?: Options[K] | null } & {
   unknown_fields?: object
   raw_duration_warnings?: string[]
 }
-export type Fallback = { hostname: string; service: string; origin_request: Origin; unknown_fields: object }
+export type Fallback = {
+  hostname: string
+  service: string
+  origin_request: Origin
+  unknown_fields: object
+}
 export type Rule = Fallback & { index: number; path: string }
 export type Config = {
   account_id: string

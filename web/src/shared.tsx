@@ -161,7 +161,10 @@ export function Tag({ children, tone = 'neutral' }: { children: ReactNode; tone?
 }
 export const health = { healthy: '在线', degraded: '降级', down: '离线', inactive: '未激活' }
 export const modes: Record<Mode, string> = { manage_only: '仅管理', manage_and_run: '本机运行' }
-export const sources = { cloudflare: '远程托管', local: '本地配置只读' }
+export const sources: Partial<Record<Tunnel['config_src'], string>> = {
+  cloudflare: '远程托管',
+  local: '本地配置只读',
+}
 export const tones: Record<Tunnel['status'], Tone> = {
   healthy: 'good',
   degraded: 'warn',

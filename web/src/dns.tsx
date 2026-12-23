@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useContext, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { api, ApiError, useAction } from './api'
+import { ProfileScope, useProfileApi, ApiError, useAction } from './api'
 import { Blank, Btn, Failure, Loading, Notice, Panel, Tag } from './shared'
 import type { DNSRecord, DNSResult } from './types'
 const labels = {
@@ -15,10 +15,13 @@ const labels = {
   conflict_existing_record: 'DNS 冲突 · 已有记录',
 }
 export function DNS({ url, hash, readonly }: { url: string; hash: string; readonly: boolean }) {
+  const profileKey = useContext(ProfileScope)
+  const api = useProfileApi()
   const path = url + '/dns/check'
   const q = useQuery({
-    queryKey: [path, hash],
-    queryFn: () => api<{ target_cname: string; results: DNSResult[] }>(path, 'POST', {}),
+    queryKey: [path, profileKey, hash],
+    queryFn: ({ signal }) =>
+      api<{ target_cname: string; results: DNSResult[] }>(path, 'POST', {}, signal),
     refetchOnMount: 'always',
   })
   const [conflict, block] = useState<DNSResult>()

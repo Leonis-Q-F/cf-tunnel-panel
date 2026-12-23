@@ -24,13 +24,20 @@ type (
 	}
 )
 
-type Server struct {
-	SlowConnections chan struct{}
-	mu              sync.Mutex
-	tunnels         map[cf.Key]*tunnel
-	records         map[string][]M
-	next            int
-}
+type (
+	Request struct{ Method, Path, Page, Size, Deleted string }
+	Server  struct {
+		statsMu      sync.Mutex
+		requests     []Request
+		active, peak int
+
+		SlowConnections chan struct{}
+		mu              sync.Mutex
+		tunnels         map[cf.Key]*tunnel
+		records         map[string][]M
+		next            int
+	}
+)
 
 func New() *Server {
 	s := &Server{
@@ -150,15 +157,45 @@ func page(w http.ResponseWriter, r *http.Request, rows []M) {
 	n := len(rows)
 	start := min(n, p-1)
 	out := append([]M{}, rows[start:min(n, start+1)]...)
-	send(
-		w,
-		200,
-		M{
-			"success":     true,
-			"result":      out,
-			"result_info": M{"page": p, "per_page": 1, "total_pages": n, "total_count": n, "count": len(out)},
-		},
-	)
+	info := M{"page": p, "per_page": 1, "total_pages": n, "total_count": n, "count": len(out)}
+	switch r.Header.Get("Authorization") {
+	case "Bearer no-pages":
+		delete(info, "total_pages")
+	case "Bearer no-totals":
+		delete(info, "total_pages")
+		delete(info, "total_count")
+	case "Bearer early-end":
+		delete(info, "total_pages")
+		info["total_count"] = n + 1
+	case "Bearer inflated":
+		info["total_count"] = n + 1
+	case "Bearer wrong-page":
+		info["page"] = p + 1
+	case "Bearer repeated":
+		if n > 0 {
+			out = rows[:1]
+		}
+	}
+	send(w, 200, M{"success": true, "result": out, "result_info": info})
+}
+
+func (s *Server) Requests() ([]Request, int) {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	return append([]Request{}, s.requests...), s.peak
+}
+
+func (s *Server) track(r *http.Request, path string) func() {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	q := r.URL.Query()
+	s.requests = append(s.requests, Request{r.Method, path, q.Get("page"), q.Get("per_page"), q.Get("is_deleted")})
+	if !strings.HasSuffix(path, "/connections") {
+		return func() {}
+	}
+	s.active++
+	s.peak = max(s.active, s.peak)
+	return func() { s.statsMu.Lock(); s.active--; s.statsMu.Unlock() }
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -167,8 +204,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ok(w, true)
 		return
 	}
+	defer s.track(r, path)()
 	auth := r.Header.Get("Authorization")
 	token := strings.TrimPrefix(auth, "Bearer ")
+	if token == "timeout-connections" &&
+		(strings.HasSuffix(path, "/connections") || strings.HasSuffix(path, "/dns_records")) {
+		<-r.Context().Done()
+		return
+	}
 	if token == "slow-connections" && strings.HasSuffix(path, "/connections") {
 		select {
 		case s.SlowConnections <- struct{}{}:
@@ -195,6 +238,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		token == "no-connections" && strings.HasSuffix(path, "/connections") ||
 		token == "no-config" && strings.HasSuffix(path, "/configurations") {
 		reject(w, 403)
+		return
+	}
+	if r.Method == "GET" && scenario(w, r, path, token) {
 		return
 	}
 	switch path {
@@ -266,6 +312,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		sort.Slice(all, func(i, j int) bool { return cf.Str(all[i], "id") < cf.Str(all[j], "id") })
+		switch token {
+		case "malformed":
+			all[0] = M{"id": "../invalid", "name": "policy-secret"}
+			all[1] = M{"id": "tun2", "remote_config": true, "connections": M{"secret": "policy-secret"}}
+		case "timeout-connections":
+			for i := range 12 {
+				all = append(all, M{"id": fmt.Sprint("extra", i)})
+			}
+		}
 		page(w, r, all)
 		return
 	}

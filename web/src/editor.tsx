@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
-import { api, refresh, useAction } from './api'
+import { useProfileApi, refresh, useAction } from './api'
 import { Btn, Choice, Json, Notice, Tag, TextField, rawValue, value } from './shared'
 import { ConflictView, DiffView, Fields, conflictOf, handleWriteError } from './changes'
 import { OriginFields, originPatch } from './origin'
@@ -98,6 +98,7 @@ function RuleChanges({ operation, preview }: { operation: Operation; preview: Pr
   }
 }
 export function Editor({ config, target, url, zones, failed, close, reload }: Props) {
+  const api = useProfileApi()
   const direct = typeof target === 'object' && 'direct' in target ? target.direct : undefined
   const rule = typeof target === 'object' && 'index' in target ? target : undefined
   const fallback = target === 'fallback'

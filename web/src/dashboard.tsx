@@ -1,8 +1,9 @@
+import type { UseQueryResult } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Activity, Box, ChevronRight, KeyRound, Plus, RefreshCw, Server, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, ApiError, encode, refresh, useAction, useGet } from './api'
+import { api, ApiError, encode, refresh, useProfileApi, useAction, useGet } from './api'
 import {
   Blank,
   Btn,
@@ -19,7 +20,6 @@ import {
   RunnerTag,
   Tag,
   TextField,
-  TokenNote,
   date,
   health,
   modes,
@@ -27,9 +27,17 @@ import {
   tones,
   value,
 } from './shared'
-import type { Audit, Info, Items, Profile, Tunnel } from './types'
+import type { Account, Audit, Info, Items, Profile, Tunnel, TunnelList } from './types'
 
-export function CreateTunnel({ base, close }: { base: string; close: () => void }) {
+export function CreateTunnel({
+  base,
+  profileId,
+  close,
+}: {
+  base: string
+  profileId: string
+  close: () => void
+}) {
   const [local, setLocal] = useState(false)
   const { run, busy } = useAction()
   const navigate = useNavigate()
@@ -50,12 +58,17 @@ export function CreateTunnel({ base, close }: { base: string; close: () => void 
               tunnel: Tunnel
               tunnel_token_saved: boolean
               warnings: string[]
-            }>(base, 'POST', {
-              name: value(f, 'name'),
-              mode: local ? 'manage_and_run' : 'manage_only',
-              auto_start: f.has('auto'),
-              save_tunnel_token: local,
-            })
+            }>(
+              base,
+              'POST',
+              {
+                name: value(f, 'name'),
+                mode: local ? 'manage_and_run' : 'manage_only',
+                auto_start: f.has('auto'),
+                save_tunnel_token: local,
+              },
+              { profileId },
+            )
             close()
             void refresh()
             navigate('/tunnels/' + encode(result.tunnel.id))
@@ -85,6 +98,7 @@ export function CreateTunnel({ base, close }: { base: string; close: () => void 
   )
 }
 function DeleteTunnel({ tunnel, base, close }: { tunnel: Tunnel; base: string; close: () => void }) {
+  const api = useProfileApi()
   const [cleanup, set] = useState(false)
   const { run, busy } = useAction()
   return (
@@ -194,7 +208,38 @@ export function Timeline({ limit }: { limit: number }) {
     </Panel>
   )
 }
+type ListStatus = { message: string; retry?: () => unknown; loading?: boolean }
+export function listStatus(
+  profiles: UseQueryResult,
+  accounts: UseQueryResult,
+  tunnels: UseQueryResult,
+  active: boolean,
+  selected: boolean,
+): ListStatus | undefined {
+  if (profiles.error) return { message: '凭据列表读取失败，请重试。', retry: profiles.refetch }
+  if (profiles.isPending) return { message: '正在读取凭据…', loading: true }
+  if (!active) return { message: '尚未启用 Cloudflare 凭据。' }
+  if (accounts.error)
+    return { message: '账号读取失败，请检查账号权限或默认账号 ID。', retry: accounts.refetch }
+  if (accounts.isPending) return { message: '正在读取账号…', loading: true }
+  if (!selected) return { message: '未选择账号，请配置默认账号 ID 或检查账号读取权限。' }
+  if (tunnels.error) {
+    const status = tunnels.error instanceof ApiError ? tunnels.error.status : 0
+    const message =
+      status === 403
+        ? '无权读取隧道，请检查当前账号的隧道权限。'
+        : status === 400
+          ? '凭据未启用或账号无效，请检查设置。'
+          : '隧道列表请求失败，请检查网络或稍后重试。'
+    return { message, retry: tunnels.refetch }
+  }
+  if (tunnels.isPending) return { message: '正在读取隧道…', loading: true }
+}
 type DashboardProps = {
+  statusInfo?: ListStatus
+  account?: Account
+  multiple: boolean
+  tunnels: UseQueryResult<TunnelList>
   overview: boolean
   reliable: boolean
   items: Tunnel[]
@@ -207,6 +252,10 @@ type DashboardProps = {
   authorized: boolean
 }
 export function Dashboard({
+  statusInfo,
+  account,
+  multiple,
+  tunnels,
   overview,
   reliable,
   items,
@@ -231,15 +280,15 @@ export function Dashboard({
     count: items.filter((t) => t.status === key).length,
   }))
   const rows = overview
-    ? [...items].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 6)
+    ? [...items].sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? '')).slice(0, 6)
     : items.filter(
         (t) =>
           (t.name + ' ' + t.id).toLowerCase().includes(search.trim().toLowerCase()) &&
           (!status || status === t.status) &&
           (!src || src === t.config_src) &&
-          (!mode || mode === t.runner.mode),
+          (!mode || mode === t.runner?.mode),
       )
-  const local = items.filter((t) => t.runner.mode === 'manage_and_run').length
+  const local = items.filter((t) => t.runner?.mode === 'manage_and_run').length
   return (
     <div className="stack page">
       <div className="row">
@@ -254,16 +303,19 @@ export function Dashboard({
         </Btn>
       </div>
       <Failure error={error} retry={refetch} />
-      {!base && (
-        <Panel>
-          <h2>{profile ? '选择 Cloudflare 账号' : '配置 Cloudflare API Token'}</h2>
-          <TokenNote />
-          {profile && <p>如凭据缺少账号读取权限，请在编辑凭据时填写默认账号 ID。</p>}
-          <Btn primary asChild>
-            <Link to="/settings">前往凭据与安全设置</Link>
-          </Btn>
-        </Panel>
+      {statusInfo && !statusInfo.loading && (
+        <Notice error={!!statusInfo.retry}>
+          <div className="row">
+            {items.length > 0 && '刷新失败，保留上次结果。'}
+            {statusInfo.message}
+            {statusInfo.retry && <Btn onClick={() => statusInfo.retry?.()}>重试</Btn>}
+            <Btn asChild>
+              <Link to="/settings">前往凭据与安全设置</Link>
+            </Btn>
+          </div>
+        </Notice>
       )}
+      <Notice>{tunnels.data?.warnings?.join(' ')}</Notice>
       {overview && (
         <div className="metrics">
           <Panel>
@@ -345,13 +397,14 @@ export function Dashboard({
               />
               {(
                 [
-                  ['健康状态', health, filter],
-                  ['配置来源', sources, source],
-                  ['运行模式', modes, choose],
+                  ['健康状态', health, filter, status],
+                  ['配置来源', sources, source, src],
+                  ['运行模式', modes, choose, mode],
                 ] as const
-              ).map(([label, opts, set]) => (
+              ).map(([label, opts, set, selected]) => (
                 <Choice
                   key={label}
+                  value={selected}
                   label={label}
                   options={{ '': '全部' + label, ...opts }}
                   onChange={(e) => set(e.target.value)}
@@ -359,10 +412,43 @@ export function Dashboard({
               ))}
             </div>
           )}
-          {loading ? (
-            <Loading />
-          ) : !rows.length ? (
-            <Blank>{items.length ? '没有符合条件的隧道' : '暂无隧道'}</Blank>
+          {statusInfo?.loading ? (
+            <>
+              <Loading />
+              {statusInfo.message}
+            </>
+          ) : !rows.length && items.length > 0 ? (
+            <Blank>
+              没有符合条件的隧道{' '}
+              <Btn
+                onClick={() => {
+                  query('')
+                  filter('')
+                  source('')
+                  choose('')
+                }}
+              >
+                清空筛选
+              </Btn>
+            </Blank>
+          ) : !items.length ? (
+            !statusInfo &&
+            tunnels.isSuccess &&
+            base && (
+              <div className="stack text-center">
+                <h3>{tunnels.data.list_complete === false ? '列表读取不完整' : '暂无隧道'}</h3>
+                <p>
+                  当前凭据 {profile?.name} · 账号 {account?.name} <code>{account?.id}</code>
+                </p>
+                {multiple && <p>请通过左侧账号菜单切换账号后查看。</p>}
+                <div className="row justify-center">
+                  <Btn onClick={() => void tunnels.refetch()}>刷新列表</Btn>
+                  <Btn primary onClick={create}>
+                    新建隧道
+                  </Btn>
+                </div>
+              </div>
+            )
           ) : (
             <div className="scroll">
               <table>
@@ -397,12 +483,15 @@ export function Dashboard({
                       </td>
                       {!overview && (
                         <td>
-                          <Tag>{sources[t.config_src]}</Tag>
+                          <Tag>
+                            {sources[t.config_src] ??
+                              (t.remote_config ? '远程托管（只读）' : '来源未知')}
+                          </Tag>
                         </td>
                       )}
                       <td>
-                        {modes[t.runner.mode]}
-                        {!overview && (
+                        {t.runner ? modes[t.runner.mode] : '未知'}
+                        {!overview && t.runner && (
                           <div>
                             <RunnerTag runner={t.runner} />
                           </div>
@@ -416,7 +505,7 @@ export function Dashboard({
                         ) : (
                           <Btn
                             variant="ghost"
-                            disabled={t.config_src === 'local'}
+                            disabled={t.config_src !== 'cloudflare'}
                             title={'删除 ' + t.name}
                             onClick={() => setRemove(t)}
                           >

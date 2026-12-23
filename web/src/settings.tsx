@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Plus } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, encode, profilesPath, refresh, useAction, useGet } from './api'
+import { api, encode, profilesPath, reloadProfiles, refreshWorkspace, useAction, useGet } from './api'
 import {
   Blank,
   Btn,
@@ -15,7 +15,7 @@ import {
   TokenNote,
   value,
 } from './shared'
-import type { Info, Profile, Verification } from './types'
+import type { Info, Profile, PermissionResult, Verification } from './types'
 import { Timeline } from './dashboard'
 
 function Password() {
@@ -62,24 +62,86 @@ function Password() {
     </Panel>
   )
 }
-const capabilities: Record<string, string> = {
-  accounts_readable: '读取账号',
-  zones_readable: '读取域名',
-  tunnels_readable: '读取隧道',
-  dns_readable: '读取 DNS',
+const statuses: Record<PermissionResult['status'], string> = {
+  readable: '可读',
+  read_write: '可读写',
+  read_write_unconfirmed: '可读 · 写入待确认',
+  read_only: '仅可读',
+  partial: '部分可用',
+  denied: '无权限',
+  untested: '未检测',
+  error: '检查失败',
 }
-function Verified({ data }: { data: Verification }) {
+function legacyPermissions(data: Verification): PermissionResult[] {
+  return (
+    [
+      ['accounts', '账号'],
+      ['zones', '区域 / 域名'],
+      ['tunnels', '隧道'],
+      ['dns', 'DNS'],
+    ] as const
+  ).map(([feature, label]) => {
+    const ok = data.capabilities?.[feature + '_readable']
+    const readOnly = feature === 'accounts' || feature === 'zones'
+    return {
+      feature,
+      label,
+      required_access: readOnly ? 'read' : 'read_write',
+      status: !ok ? 'untested' : readOnly ? 'readable' : 'read_write_unconfirmed',
+      read: ok ? 'allowed' : 'untested',
+      write: readOnly ? 'not_required' : ok ? 'unconfirmed' : 'untested',
+      scope: '当前凭据',
+      detail: ok ? '旧版验证结果仅包含读取权限。' : '旧版验证结果未确认读取权限。',
+    }
+  })
+}
+function Verified({
+  data,
+  active,
+  activate,
+  busy,
+}: {
+  data: Verification
+  active: boolean
+  activate: () => void
+  busy: boolean
+}) {
+  const permissions = data.permissions?.length ? data.permissions : legacyPermissions(data)
   return (
     <div className="stack">
       <div className="row">
-        <Tag tone={data.token_status === 'active' ? 'good' : 'warn'}>{data.token_status}</Tag>
-        <code>{data.token_id}</code>
+        <Tag tone={active ? 'good' : 'neutral'}>{active ? '使用中' : '未启用'}</Tag>
+        <Tag tone={data.token_status === 'active' ? 'good' : 'warn'}>
+          {data.token_type === 'account' ? '账号令牌' : '用户令牌'} · {data.token_status}
+        </Tag>
+        <code className="grow">{data.token_id}</code>
+        {!active && (
+          <Btn primary disabled={busy} onClick={activate}>
+            启用此凭据
+          </Btn>
+        )}
       </div>
-      <div className="row">
-        {Object.entries(data.capabilities ?? {}).map(([k, ok]) => (
-          <Tag key={k} tone={ok ? 'good' : 'warn'}>
-            {capabilities[k] ?? k} · {ok ? '可用' : '不可用'}
-          </Tag>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        {permissions.map((p) => (
+          <section className="permission" key={p.feature}>
+            <div className="row">
+              <h3>{p.label}</h3>
+              <small className="grow">{p.required_access === 'read' ? '仅需读取' : '读写'}</small>
+              <Tag
+                tone={
+                  ['readable', 'read_write'].includes(p.status)
+                    ? 'good'
+                    : ['error', 'denied'].includes(p.status)
+                      ? 'bad'
+                      : 'warn'
+                }
+              >
+                {statuses[p.status]}
+              </Tag>
+            </div>
+            <div>{p.scope}</div>
+            <p>{p.detail}</p>
+          </section>
         ))}
       </div>
       <Notice>{data.warnings?.join(' ')}</Notice>
@@ -116,8 +178,8 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
   const save = async (path: string, method: 'POST' | 'PUT' | 'DELETE', body?: object) => {
     await api(path, method, body)
     close()
+    await reloadProfiles()
     toast.success('凭据已更新')
-    await refresh()
   }
   return (
     <div className="stack page">
@@ -155,13 +217,11 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
             <Btn
               disabled={busy}
               onClick={() =>
-                void run(async () =>
-                  show({
-                    kind: '验证',
-                    profile,
-                    data: await api<Verification>(url(profile) + '/verify', 'POST', {}),
-                  }),
-                )
+                void run(async () => {
+                  const data = await api<Verification>(url(profile) + '/verify', 'POST', {})
+                  show({ kind: '验证', profile, data })
+                  if (data.is_active ?? profile.is_active) await refreshWorkspace()
+                })
               }
             >
               验证权限
@@ -184,7 +244,8 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
                 面板版本: info.version,
                 操作系统: info.os + '/' + info.arch,
                 'Go 版本': info.go_version,
-                cloudflared: info.cloudflared_version || (info.cloudflared_available ? '可用，版本未知' : '不可用'),
+                cloudflared:
+                  info.cloudflared_version || (info.cloudflared_available ? '可用，版本未知' : '不可用'),
                 数据目录: info.data_dir,
                 已配置连接器: info.total_configured_runners,
                 'API 地址': info.cloudflare_api_base_url,
@@ -202,9 +263,19 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
       </div>
       <Timeline limit={50} />
       {dialog && (
-        <Modal busy={busy} title={(p ? dialog.kind : '添加') + '凭据 ' + (p?.name ?? '')} close={close}>
+        <Modal
+          wide={dialog.kind === '验证'}
+          busy={busy}
+          title={(p ? dialog.kind : '添加') + '凭据 ' + (p?.name ?? '')}
+          close={close}
+        >
           {dialog.kind === '验证' ? (
-            <Verified data={dialog.data} />
+            <Verified
+              data={dialog.data}
+              active={dialog.data.is_active ?? dialog.profile.is_active}
+              busy={busy}
+              activate={() => void run(() => save(url(dialog.profile), 'PUT', { set_active: true }))}
+            />
           ) : dialog.kind === '删除' ? (
             <>
               <Notice error>删除后面板将失去此凭据的管理权限。</Notice>

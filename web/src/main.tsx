@@ -30,11 +30,11 @@ import {
   DropdownMenuItem,
   DropdownMenuGroup,
 } from '@/components/ui/dropdown-menu'
-import { api, client, clearSession, encode, profilesPath, useAction, useGet } from './api'
+import { ProfileScope, api, client, clearSession, encode, profilesPath, useAction, useGet } from './api'
 import { Brand, Btn, Choice, Failure, Loading, Modal, Notice, health, tones } from './shared'
 import { AuthForm } from './auth'
-import { Dashboard, CreateTunnel } from './dashboard'
-import type { Auth, Account, Items, Profile, Tunnel, Zone } from './types'
+import { Dashboard, CreateTunnel, listStatus } from './dashboard'
+import type { Auth, Account, Items, Profile, TunnelList, Zone } from './types'
 import './style.css'
 const Settings = lazy(() => import('./settings'))
 const TunnelDetail = lazy(() => import('./detail'))
@@ -107,27 +107,43 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
   const location = useLocation()
   const [collapsed, collapse] = useState(false)
   const [mobile, menu] = useState(false)
-  const [create, creating] = useState(false)
+  const [create, creating] = useState<{ profileId: string; base: string }>()
   const { run, busy } = useAction()
   const profiles = useGet<Items<Profile>>(profilesPath)
   const profile = profiles.data?.items?.find((p) => p.is_active)
   const id = profile?.id ?? ''
+  const profileKey = profile ? `${profile.id}:${profile.updated_at}` : ''
   const accounts = useGet<Items<Account> & { fallback_account_id: string; warning: string }>(
-    id ? '/cloudflare/accounts?profile_id=' + encode(id) : '',
+    id ? '/cloudflare/accounts' : '',
+    profileKey,
   )
   const choices = [...(accounts.data?.items ?? [])]
-  const fallback = accounts.data?.fallback_account_id || profile?.default_account_id
+  const fallback = accounts.data?.fallback_account_id
   if (fallback && !choices.some((a) => a.id === fallback)) choices.push({ id: fallback, name: fallback })
   const [selection, select] = useState<Record<string, string>>({})
   const account =
-    choices.find((a) => a.id === (selection[id] ?? localStorage.getItem('account.' + id)))?.id ??
+    [
+      selection[profileKey],
+      localStorage.getItem('account.' + id),
+      profile?.default_account_id,
+      fallback,
+    ].find((value) => value && choices.some((a) => a.id === value)) ??
     choices[0]?.id ??
     ''
   const base = account ? '/accounts/' + encode(account) + '/tunnels' : ''
-  const tunnels = useGet<Items<Tunnel> & { warnings: string[] }>(base, id)
+  const tunnels = useGet<TunnelList>(base, profileKey)
   const zones = useGet<Items<Zone> & { warning: string; complete: boolean }>(
-    account ? '/cloudflare/zones?account_id=' + encode(account) + '&profile_id=' + encode(id) : '',
+    account ? '/cloudflare/zones?account_id=' + encode(account) : '',
+    profileKey,
   )
+  useEffect(() => {
+    if (location.pathname === '/tunnels' && base)
+      void client.refetchQueries(
+        { queryKey: [base, profileKey], stale: true, type: 'active' },
+        { cancelRefetch: false },
+      )
+  }, [base, profileKey, location.pathname])
+  const status = listStatus(profiles, accounts, tunnels, !!profile, !!base)
   const items = tunnels.data?.items ?? []
   const switcher = (
     <Choice
@@ -142,7 +158,7 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
       onChange={(e) => {
         const next = e.target.value
         localStorage.setItem('account.' + id, next)
-        select({ ...selection, [id]: next })
+        select({ ...selection, [profileKey]: next })
         menu(false)
         nav('/tunnels')
       }}
@@ -150,7 +166,7 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
   )
   const openCreate = () => {
     menu(false)
-    creating(true)
+    creating({ profileId: id, base })
   }
   const sidebar = (
     <nav className="sidebar" aria-label="管理导航">
@@ -169,6 +185,22 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
         凭据与安全设置
       </NavLink>
       <p>我的隧道</p>
+      {status ? (
+        <div className="list-status" role="status">
+          {status.message}
+          {status.retry && (
+            <Btn size="sm" variant="ghost" onClick={() => status.retry?.()}>
+              重试
+            </Btn>
+          )}
+        </div>
+      ) : (
+        !items.length && (
+          <div className="list-status">
+            {tunnels.data?.list_complete === false ? '列表读取不完整' : '暂无隧道'}
+          </div>
+        )
+      )}
       {items.map((t) => (
         <NavLink to={'/tunnels/' + encode(t.id)} key={t.id} onClick={() => menu(false)}>
           <Network />
@@ -244,26 +276,26 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
       <div className={collapsed ? 'layout collapsed' : 'layout'}>
         <aside>{sidebar}</aside>
         <main>
-          {[profiles, accounts, tunnels, zones].map((q, i) => (
-            <Failure key={i} error={q.error} retry={q.refetch} />
-          ))}
-          <Notice>
-            {[accounts.data?.warning, zones.data?.warning, ...(tunnels.data?.warnings ?? [])]
-              .filter(Boolean)
-              .join(' ')}
-          </Notice>
+          {location.pathname === '/settings' && (
+            <Failure error={profiles.error} retry={profiles.refetch} />
+          )}
+          <Failure error={zones.error} retry={zones.refetch} />
+          <Notice>{[accounts.data?.warning, zones.data?.warning].filter(Boolean).join(' ')}</Notice>
           <Suspense fallback={<Loading />}>
-            <Routes key={id + ':' + account}>
-              <Route path="/settings" element={<Settings profiles={profiles.data?.items ?? []} />} />
-              {['/', '/tunnels'].map((path) => (
-                <Route
-                  key={path}
-                  path={path}
-                  element={
-                    pending ? (
-                      <Loading />
-                    ) : (
+            <ProfileScope.Provider value={profileKey}>
+              <Routes>
+                <Route path="/settings" element={<Settings profiles={profiles.data?.items ?? []} />} />
+                {['/', '/tunnels'].map((path) => (
+                  <Route
+                    key={path}
+                    path={path}
+                    element={
                       <Dashboard
+                        key={profileKey + base}
+                        statusInfo={status}
+                        account={choices.find((a) => a.id === account)}
+                        multiple={choices.length > 1}
+                        tunnels={tunnels}
                         overview={path === '/'}
                         items={items}
                         base={base}
@@ -277,34 +309,34 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
                           !!accounts.data?.items?.length || !!tunnels.data || !!zones.data?.items?.length
                         }
                       />
+                    }
+                  />
+                ))}
+                <Route
+                  path="/tunnels/:tunnelId"
+                  element={
+                    pending ? (
+                      <Loading />
+                    ) : base ? (
+                      <TunnelDetail
+                        key={profileKey + base + location.pathname}
+                        base={base}
+                        profileKey={profileKey}
+                        tunnels={items}
+                        zones={zones.data?.items ?? []}
+                      />
+                    ) : (
+                      <Navigate to="/tunnels" replace />
                     )
                   }
                 />
-              ))}
-              <Route
-                path="/tunnels/:tunnelId"
-                element={
-                  pending ? (
-                    <Loading />
-                  ) : base ? (
-                    <TunnelDetail
-                      key={location.pathname}
-                      base={base}
-                      profileId={id}
-                      tunnels={items}
-                      zones={zones.data?.items ?? []}
-                    />
-                  ) : (
-                    <Navigate to="/tunnels" replace />
-                  )
-                }
-              />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </ProfileScope.Provider>
           </Suspense>
         </main>
       </div>
-      {create && base && <CreateTunnel base={base} close={() => creating(false)} />}
+      {create && <CreateTunnel {...create} close={() => creating(undefined)} />}
     </>
   )
 }

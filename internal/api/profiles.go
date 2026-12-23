@@ -4,8 +4,8 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
-	"net/url"
 	"strings"
+	"time"
 
 	"cf-tunnel-panel/internal/runner"
 	"cf-tunnel-panel/internal/store"
@@ -76,36 +76,58 @@ func (s *Server) profiles(q *request) (any, error) {
 	if _, ok := runner.TokenIdentity(p.Token); ok {
 		return nil, cf.Invalid("请使用 Cloudflare API 令牌")
 	}
-	p.Updated = store.Now()
+	p.Updated = time.Now().UTC().Format(time.RFC3339Nano)
 	s.red.Add(p.Token)
 	p.Name = s.red.Clean(p.Name)
 	return M{"profile": view(p)}, s.db.Save(p)
 }
 
-func (s *Server) client(id string) (*cf.Client, string, error) {
+func (s *Server) resolve(q *request, write bool) (*cf.Client, store.Profile, error) {
+	values := q.Header.Values("X-CF-Profile-ID")
+	if !write && len(values) == 0 && q.Method == "GET" && q.key.Tunnel == "" {
+		values = q.URL.Query()["profile_id"]
+	}
+	expected := ""
+	if len(values) > 0 {
+		if len(values) != 1 || !cf.Valid(values[0]) {
+			return nil, store.Profile{}, cf.Invalid("凭据 ID 无效")
+		}
+		expected = values[0]
+	}
+	id := expected
+	if write {
+		id = ""
+	}
 	p, e := s.db.Profile(id)
+	if write && expected != "" && (errors.Is(e, sql.ErrNoRows) || e == nil && p.ID != expected) {
+		return nil, p, problem(409, "PROFILE_MISMATCH", "当前生效的 Cloudflare 凭据已切换，请刷新页面后重试。")
+	}
 	if errors.Is(e, sql.ErrNoRows) && id == "" {
-		return nil, "", cf.Invalid("请先启用 API 凭据")
+		return nil, p, cf.Invalid("请先启用 API 凭据")
 	}
 	if e != nil {
-		return nil, "", e
+		return nil, p, e
 	}
+	return s.client(p), p, nil
+}
+
+func (s *Server) client(p store.Profile) *cf.Client {
 	client := cf.New(s.cfg.CloudflareAPIBaseURL, p.Token, s.red)
 	client.ProfileID = p.ID
-	return client, p.Account, nil
+	return client
 }
 
 func (s *Server) accounts(q *request) (any, error) {
-	c, id, e := s.client(q.URL.Query().Get("profile_id"))
+	c, p, e := s.resolve(q, false)
 	if e != nil {
 		return nil, e
 	}
-	a, w, e := c.Accounts(q.Context(), id)
-	return M{"items": a, "fallback_account_id": id, "warning": w}, e
+	a, w, e := c.Accounts(q.Context(), p.Account)
+	return M{"items": a, "fallback_account_id": p.Account, "warning": w}, e
 }
 
 func (s *Server) zones(q *request) (any, error) {
-	c, _, e := s.client(q.URL.Query().Get("profile_id"))
+	c, _, e := s.resolve(q, false)
 	if e != nil {
 		return nil, e
 	}
@@ -117,54 +139,14 @@ func (s *Server) zones(q *request) (any, error) {
 }
 
 func (s *Server) verify(q *request) (any, error) {
-	c, id, e := s.client(q.PathValue("id"))
+	p, e := s.db.Profile(q.PathValue("id"))
 	if e != nil {
 		return nil, e
 	}
-	ctx := q.Context()
-	v, e := c.Get(ctx, "/user/tokens/verify")
+	result, e := s.client(p).Verify(q.Context(), p.Account)
 	if e != nil {
 		return nil, e
 	}
-	accounts, w, e := c.Accounts(ctx, id)
-	if e != nil {
-		return nil, e
-	}
-	warnings := []string{}
-	if w != "" {
-		warnings = append(warnings, w)
-	}
-	zones, e := c.Zones(ctx, "")
-	zonesOK := e == nil
-	if !zonesOK {
-		warnings = append(warnings, "无法读取区域")
-		zones = []M{}
-	}
-	caps := M{"accounts_readable": w == "", "zones_readable": zonesOK, "tunnels_readable": false, "dns_readable": false}
-	if len(accounts) > 0 && cf.Valid(cf.Str(accounts[0], "id")) {
-		_, e = c.List(ctx, "/accounts/"+cf.Str(accounts[0], "id")+"/cfd_tunnel", url.Values{"is_deleted": {"false"}})
-		caps["tunnels_readable"] = e == nil
-		if e != nil {
-			warnings = append(warnings, "无法读取隧道")
-		}
-	}
-	if len(zones) > 0 && cf.Valid(cf.Str(zones[0], "id")) {
-		_, e = c.List(
-			ctx,
-			"/zones/"+cf.Str(zones[0], "id")+"/dns_records",
-			url.Values{"name": {cf.Str(zones[0], "name")}},
-		)
-		caps["dns_readable"] = e == nil
-		if e != nil {
-			warnings = append(warnings, "无法读取 DNS")
-		}
-	}
-	return M{
-		"token_status": v["status"],
-		"token_id":     v["id"],
-		"accounts":     accounts,
-		"zones":        zones,
-		"capabilities": caps,
-		"warnings":     warnings,
-	}, nil
+	result["profile_id"], result["profile_name"], result["is_active"] = p.ID, s.red.Clean(p.Name), p.Active
+	return result, nil
 }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { api, ApiError, prefix, refresh, useAction } from './api'
+import { api, useProfileApi, ApiError, prefix, refresh, useAction } from './api'
 import {
   Blank,
   Btn,
@@ -183,6 +183,7 @@ export function Local({
   runner: Runner
   onStatus: (r: Runner) => void
 }) {
+  const api = useProfileApi()
   const path = url + '/runner'
   const { busy, run } = useAction()
   const [duplicate, set] = useState<{ action: string; data: Connections }>()

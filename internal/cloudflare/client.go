@@ -70,13 +70,14 @@ type envelope struct {
 	Success bool
 	Result  json.RawMessage
 	Errors  []struct {
-		Code    int
-		Message string
+		Code int
 	}
 	Info struct {
-		Page, Count int
-		Pages       int `json:"total_pages"`
-		Total       int `json:"total_count"`
+		Page    int
+		Count   *int
+		PerPage int `json:"per_page"`
+		Pages   int `json:"total_pages"`
+		Total   int `json:"total_count"`
 	} `json:"result_info"`
 }
 
@@ -117,9 +118,6 @@ func (c *Client) request(ctx context.Context, method, path string, body any) (en
 	details := M{"upstream_status": resp.StatusCode}
 	if len(res.Errors) > 0 {
 		details["upstream_code"] = res.Errors[0].Code
-		if method == "GET" {
-			details["upstream_message"] = c.Red.Clean(res.Errors[0].Message)
-		}
 	}
 	return res, &Error{status, code, msg, details}
 }
@@ -149,30 +147,113 @@ func (c *Client) Get(ctx context.Context, path string) (M, error) {
 	return m, e
 }
 
-func (c *Client) List(ctx context.Context, path string, q url.Values) ([]M, error) {
-	all := []M{}
-	for page := 1; page <= 10000; page++ {
-		q.Set("page", fmt.Sprint(page))
-		q.Set("per_page", "50")
-		r, e := c.request(ctx, "GET", path+"?"+q.Encode(), nil)
-		if e != nil {
-			return nil, e
-		}
-		var chunk []M
-		d := json.NewDecoder(bytes.NewReader(r.Result))
-		d.UseNumber()
-		if d.Decode(&chunk) != nil || chunk == nil || r.Info.Page > 0 && r.Info.Page != page {
-			return nil, Upstream("分页响应无效")
-		}
-		all = append(all, chunk...)
-		if r.Info.Pages <= page && r.Info.Total <= len(all) {
-			return all, nil
-		}
-		if len(chunk) == 0 {
-			break
-		}
+type ListResult struct {
+	Items    []M
+	Complete bool
+	Warning  string
+}
+
+func (c *Client) listPage(
+	ctx context.Context,
+	path string,
+	query url.Values,
+	page, perPage int,
+) ([]M, envelope, error) {
+	q := make(url.Values, len(query)+2)
+	for k, v := range query {
+		q[k] = v
 	}
-	return nil, Upstream("分页响应不完整")
+	q.Set("page", fmt.Sprint(page))
+	q.Set("per_page", fmt.Sprint(perPage))
+	r, e := c.request(ctx, "GET", path+"?"+q.Encode(), nil)
+	if e != nil {
+		return nil, r, e
+	}
+	var chunk []M
+	d := json.NewDecoder(bytes.NewReader(r.Result))
+	d.UseNumber()
+	i := r.Info
+	if d.Decode(&chunk) != nil || i.Page != 0 && i.Page != page || i.Pages < 0 || i.Total < 0 || i.PerPage < 0 {
+		return nil, r, Upstream("分页响应无效")
+	}
+	return chunk, r, nil
+}
+
+func (c *Client) ListPage(ctx context.Context, path string, q url.Values, perPage int) ([]M, error) {
+	rows, r, e := c.listPage(ctx, path, q, 1, perPage)
+	if e != nil {
+		return nil, e
+	}
+	if rows == nil || len(rows) == 0 && (r.Info.Total > 0 || r.Info.Pages > 1) ||
+		r.Info.Count != nil && *r.Info.Count != len(rows) {
+		return nil, Upstream("分页响应无效")
+	}
+	return rows, nil
+}
+
+func (c *Client) List(ctx context.Context, path string, q url.Values) ([]M, error) {
+	result, e := c.list(ctx, path, q)
+	if e != nil {
+		return nil, e
+	}
+	if !result.Complete {
+		return nil, Upstream("分页响应不完整")
+	}
+	return result.Items, nil
+}
+
+func (c *Client) ListTolerant(ctx context.Context, path string, q url.Values) (ListResult, error) {
+	return c.list(ctx, path, q)
+}
+
+func (c *Client) list(ctx context.Context, path string, q url.Values) (ListResult, error) {
+	const perPage = 50
+	result := ListResult{Items: []M{}, Warning: "隧道列表响应不完整，请稍后刷新。"}
+	seen := map[string]bool{}
+	total, pages := 0, 0
+	for page := 1; page <= 10000; page++ {
+		chunk, r, e := c.listPage(ctx, path, q, page, perPage)
+		if e != nil {
+			return ListResult{}, e
+		}
+		i := r.Info
+		total, pages = max(total, i.Total), max(pages, i.Pages)
+		if chunk == nil {
+			return result, nil
+		}
+		duplicate := false
+		for _, row := range chunk {
+			key := Str(row, "id")
+			if key == "" {
+				key = string(JSON(row))
+			}
+			if seen[key] {
+				duplicate = true
+				continue
+			}
+			seen[key] = true
+			result.Items = append(result.Items, row)
+		}
+		if duplicate || i.Count != nil && *i.Count != len(chunk) {
+			return result, nil
+		}
+		effectivePerPage := perPage
+		if i.PerPage > 0 {
+			effectivePerPage = i.PerPage
+		}
+		more := page < i.Pages ||
+			i.Pages == 0 && (len(result.Items) < i.Total || i.Total == 0 && len(chunk) >= effectivePerPage)
+		if len(chunk) > 0 && more {
+			continue
+		}
+		if page < pages || len(result.Items) < total || len(chunk) == 0 && page > 1 && page == pages {
+			return result, nil
+		}
+		result.Complete = true
+		result.Warning = ""
+		return result, nil
+	}
+	return result, nil
 }
 
 func (c *Client) Remote(ctx context.Context, k Key) error {
@@ -205,12 +286,12 @@ func (c *Client) Connections(ctx context.Context, k Key) ([]M, error) {
 			out = append(
 				out,
 				M{
-					"id":                   Str(v, "id"),
-					"client_id":            Str(r, "id"),
-					"client_version":       Str(r, "version"),
-					"origin_ip":            Str(v, "origin_ip"),
-					"colo_name":            Str(v, "colo_name"),
-					"opened_at":            Str(v, "opened_at"),
+					"id":                   c.Red.Clean(Str(v, "id")),
+					"client_id":            c.Red.Clean(Str(r, "id")),
+					"client_version":       c.Red.Clean(Str(r, "version")),
+					"origin_ip":            c.Red.Clean(Str(v, "origin_ip")),
+					"colo_name":            c.Red.Clean(Str(v, "colo_name")),
+					"opened_at":            c.Red.Clean(Str(v, "opened_at")),
 					"is_pending_reconnect": v["is_pending_reconnect"] == true,
 				},
 			)

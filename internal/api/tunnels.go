@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"cf-tunnel-panel/internal/probe"
@@ -14,9 +16,22 @@ import (
 	cf "cf-tunnel-panel/internal/cloudflare"
 )
 
-func (s *Server) summary(q *request, c *cf.Client, t M) (M, string) {
-	k := cf.Key{Account: q.key.Account, Tunnel: cf.Str(t, "id")}
-	conn, e := c.Connections(q.Context(), k)
+const connectionTimeout = 7 * time.Second
+
+type connections struct {
+	rows []M
+	err  error
+}
+
+func lookup(ctx context.Context, c *cf.Client, k cf.Key) connections {
+	ctx, cancel := context.WithTimeout(ctx, connectionTimeout)
+	defer cancel()
+	rows, err := c.Connections(ctx, k)
+	return connections{rows, err}
+}
+
+func (s *Server) summary(k cf.Key, t M, result connections) (M, string) {
+	conn, e := result.rows, result.err
 	warning := ""
 	if e != nil {
 		conn = []M{}
@@ -33,7 +48,8 @@ func (s *Server) summary(q *request, c *cf.Client, t M) (M, string) {
 		"connections_warning":     warning,
 		"active_connection_count": len(conn),
 		"runner":                  s.runners.Get(k).Summary(),
-		"remote_config":           t["config_src"] == "cloudflare",
+		"remote_config": t["config_src"] == "cloudflare" ||
+			cf.Str(t, "config_src") == "" && t["remote_config"] == true,
 	}
 	for _, field := range []string{"name", "status", "config_src", "created_at", "conns_active_at", "conns_inactive_at"} {
 		m[field] = s.red.Clean(cf.Str(t, field))
@@ -41,29 +57,111 @@ func (s *Server) summary(q *request, c *cf.Client, t M) (M, string) {
 	return m, warning
 }
 
+func loadConnections(ctx context.Context, c *cf.Client, keys []cf.Key) []connections {
+	ctx, cancel := context.WithTimeout(ctx, connectionTimeout)
+	defer cancel()
+	results := make([]connections, len(keys))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(len(keys), 6) {
+		wg.Go(func() {
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				results[i] = lookup(ctx, c, keys[i])
+			}
+		})
+	}
+dispatch:
+	for i := range keys {
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case jobs <- i:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	for i, v := range results {
+		if v.rows == nil && v.err == nil {
+			results[i].err = cf.Upstream("连接器查询超时")
+		}
+	}
+	return results
+}
+
+func otherTunnels(ctx context.Context, c *cf.Client, account string) int {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	rows, _ := c.ListPage(ctx, "/accounts/"+account+"/tunnels", url.Values{"is_deleted": {"false"}}, 20)
+	n := 0
+	for _, t := range rows {
+		kind := cf.Str(t, "tun_type")
+		if kind == "" {
+			kind = cf.Str(t, "type")
+		}
+		if kind != "" && kind != "cfd_tunnel" {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Server) listTunnels(q *request, c *cf.Client, base, name string) (any, error) {
+	list, e := c.ListTolerant(q.Context(), base, url.Values{"is_deleted": {"false"}})
+	if e != nil {
+		return nil, e
+	}
+	items, warnings := []M{}, []string{}
+	if !list.Complete {
+		warnings = append(warnings, list.Warning)
+	}
+	keys := []cf.Key{}
+	valid := []M{}
+	for _, t := range list.Items {
+		id := cf.Str(t, "id")
+		if !cf.Valid(id) || s.red.Clean(id) != id {
+			continue
+		}
+		keys = append(keys, cf.Key{Account: q.key.Account, Tunnel: id})
+		valid = append(valid, t)
+	}
+	if len(valid) != len(list.Items) {
+		list.Complete = false
+		warnings = append(warnings, "已跳过标识无效的隧道。")
+	}
+	results := loadConnections(q.Context(), c, keys)
+	unknown := false
+	for i, k := range keys {
+		m, w := s.summary(k, valid[i], results[i])
+		items = append(items, m)
+		unknown = unknown || w != ""
+	}
+	if unknown {
+		warnings = append(warnings, "部分隧道的连接器状态未知，请检查权限或稍后刷新。")
+	}
+	other := 0
+	if len(items) == 0 && list.Complete {
+		other = otherTunnels(q.Context(), c, q.key.Account)
+		if other > 0 {
+			warnings = append(warnings, "此账号存在其他类型的隧道，面板仅展示 cloudflared 隧道。")
+		}
+	}
+	return M{
+		"items": items, "warnings": warnings, "profile_id": c.ProfileID, "profile_name": s.red.Clean(name),
+		"account_id": q.key.Account, "list_complete": list.Complete, "other_tunnel_types_count": other,
+	}, nil
+}
+
 func (s *Server) tunnels(q *request) (any, error) {
-	c, _, e := s.client("")
+	c, p, e := s.resolve(q, q.Method == "POST")
 	if e != nil {
 		return nil, e
 	}
 	base := "/accounts/" + q.key.Account + "/cfd_tunnel"
 	if q.Method != "POST" {
-		ts, e := c.List(q.Context(), base, url.Values{"is_deleted": {"false"}})
-		if e != nil {
-			return nil, e
-		}
-		items, warnings := []M{}, []string{}
-		for _, t := range ts {
-			if !cf.Valid(cf.Str(t, "id")) {
-				return nil, cf.Upstream("隧道 ID 无效")
-			}
-			m, w := s.summary(q, c, t)
-			items = append(items, m)
-			if w != "" {
-				warnings = append(warnings, cf.Str(m, "name")+" · "+w)
-			}
-		}
-		return M{"items": items, "warnings": warnings}, nil
+		return s.listTunnels(q, c, base, p.Name)
 	}
 	mode := cf.Str(q.body, "mode")
 	if mode == "" {
@@ -78,7 +176,7 @@ func (s *Server) tunnels(q *request) (any, error) {
 		return nil, e
 	}
 	q.key.Tunnel = cf.Str(t, "id")
-	if !cf.Valid(q.key.Tunnel) {
+	if !cf.Valid(q.key.Tunnel) || s.red.Clean(q.key.Tunnel) != q.key.Tunnel {
 		return nil, cf.Upstream("隧道 ID 无效")
 	}
 	save := q.body["save_tunnel_token"] == true
@@ -88,13 +186,13 @@ func (s *Server) tunnels(q *request) (any, error) {
 	if e != nil {
 		warnings = append(warnings, "隧道已创建，本机连接器设置和 Tunnel Token 未保存，请检查权限后重新配置。")
 	}
-	m, _ := s.summary(q, c, t)
+	m, _ := s.summary(q.key, t, lookup(q.Context(), c, q.key))
 	q.status = 201
 	return M{"tunnel": m, "tunnel_token_saved": save && e == nil, "warnings": warnings}, nil
 }
 
 func (s *Server) tunnel(q *request) (any, error) {
-	c, _, e := s.client("")
+	c, _, e := s.resolve(q, q.Method == "DELETE")
 	if e != nil {
 		return nil, e
 	}
@@ -108,13 +206,16 @@ func (s *Server) tunnel(q *request) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	m, _ := s.summary(q, c, t)
+	if cf.Str(t, "id") != k.Tunnel || s.red.Clean(k.Tunnel) != k.Tunnel {
+		return nil, cf.Upstream("隧道 ID 不匹配")
+	}
+	m, _ := s.summary(k, t, lookup(ctx, c, k))
 	var n int
 	if e = s.db.QueryRow("SELECT count(*) FROM config_backups WHERE account_id=? AND tunnel_id=?", k.Account, k.Tunnel).
 		Scan(&n); e != nil {
 		return nil, e
 	}
-	state, e := s.readConfig(q)
+	state, e := s.configState(q, c)
 	if e != nil {
 		state = cf.Config{Source: "unknown"}.View(k, "", s.red)
 	}
@@ -122,7 +223,7 @@ func (s *Server) tunnel(q *request) (any, error) {
 }
 
 func (s *Server) dns(q *request) (any, error) {
-	c, _, e := s.client("")
+	c, _, e := s.resolve(q, path.Base(q.URL.Path) == "cname")
 	if e != nil {
 		return nil, e
 	}
@@ -157,12 +258,12 @@ func (s *Server) dns(q *request) (any, error) {
 }
 
 func (s *Server) probe(q *request) (any, error) {
+	c, _, e := s.resolve(q, false)
+	if e != nil {
+		return nil, e
+	}
 	rules := []M{q.body}
 	if q.body["probe_all_rules"] == true {
-		c, _, e := s.client("")
-		if e != nil {
-			return nil, e
-		}
 		cfg, e := c.Config(q.Context(), q.key)
 		if e != nil {
 			return nil, e
@@ -208,7 +309,7 @@ func (s *Server) run(q *request) (any, error) {
 		if q.body["mode"] != "manage_only" || q.body["fetch_token_from_cf"] == true ||
 			cf.Str(q.body, "tunnel_token") != "" {
 			var e error
-			c, _, e = s.client("")
+			c, _, e = s.resolve(q, true)
 			if e != nil {
 				return nil, e
 			}
@@ -216,7 +317,15 @@ func (s *Server) run(q *request) (any, error) {
 		v, e := r.Configure(q.Context(), c, q.body)
 		return M{"runner": v}, e
 	}
-	v, e := r.Action(q.Context(), action, q.body["force_duplicate"] == true)
+	var profile *store.Profile
+	if action != "stop" {
+		_, p, e := s.resolve(q, true)
+		if e != nil {
+			return nil, e
+		}
+		profile = &p
+	}
+	v, e := r.Action(q.Context(), action, q.body["force_duplicate"] == true, profile)
 	return M{"runner": v}, e
 }
 

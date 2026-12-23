@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { api, ApiError, refresh, useAction, useGet } from './api'
+import { useProfileApi, ApiError, refresh, useAction, useGet } from './api'
 import { Blank, Btn, Failure, Loading, Modal, Notice, Panel, TextField, date, value } from './shared'
 import type { Backup, BackupPreview, Conflict, Diff, Items } from './types'
 
@@ -132,6 +132,7 @@ export function Backups({
   readonly: boolean
   reload: () => Promise<void>
 }) {
+  const api = useProfileApi()
   const path = url + '/backups'
   const q = useGet<Items<Backup>>(path)
   const [preview, set] = useState<BackupPreview>()

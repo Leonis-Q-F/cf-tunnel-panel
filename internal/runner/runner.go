@@ -95,7 +95,7 @@ func New(d *store.DB, c config.Config, r *crypto.Redactor) (*Manager, error) {
 			x.opMu.Lock()
 			defer x.opMu.Unlock()
 			if x.auto && x.status == "starting" {
-				_ = x.start(m.ctx, false, true)
+				_ = x.start(m.ctx, false, nil)
 			}
 		}()
 	}
@@ -286,22 +286,20 @@ func (r *Runner) Delete(ctx context.Context, c *cf.Client, cleanup bool) (cf.M, 
 	if e := c.Remote(ctx, r.key); e != nil {
 		return nil, e
 	}
+	conns, e := c.Connections(ctx, r.key)
+	if e != nil {
+		return nil, e
+	}
 	if cleanup {
 		if e := c.Do(ctx, "DELETE", r.key.Path()+"/connections", nil, nil); e != nil {
 			return nil, e
 		}
-	} else {
-		conns, e := c.Connections(ctx, r.key)
-		if e != nil {
-			return nil, e
-		}
-		if len(conns) > 0 {
-			return nil, &cf.Error{
-				Status:  409,
-				Code:    "REMOTE_CONNECTOR_ACTIVE",
-				Message: "仍有活跃连接器",
-				Details: cf.M{"active_connection_count": len(conns), "connectors": conns},
-			}
+	} else if len(conns) > 0 {
+		return nil, &cf.Error{
+			Status:  409,
+			Code:    "REMOTE_CONNECTOR_ACTIVE",
+			Message: "仍有活跃连接器",
+			Details: cf.M{"active_connection_count": len(conns), "connectors": conns},
 		}
 	}
 	if e := c.Do(ctx, "DELETE", r.key.Path(), nil, nil); e != nil {
@@ -321,7 +319,7 @@ func (r *Runner) Delete(ctx context.Context, c *cf.Client, cleanup bool) (cf.M, 
 	r.settings = settings{key: r.key, mode: "manage_only", source: "none"}
 	r.restarts = 0
 	r.change("stopped", "")
-	_, e := r.m.db.Exec("DELETE FROM tunnel_runners WHERE account_id=? AND tunnel_id=?", r.key.Account, r.key.Tunnel)
+	_, e = r.m.db.Exec("DELETE FROM tunnel_runners WHERE account_id=? AND tunnel_id=?", r.key.Account, r.key.Tunnel)
 	return cf.M{"deleted": true, "stopped_local_runner": running}, e
 }
 
@@ -345,7 +343,7 @@ func (r *Runner) stop() {
 	r.change("stopped", "")
 }
 
-func (r *Runner) Action(ctx context.Context, action string, force bool) (cf.M, error) {
+func (r *Runner) Action(ctx context.Context, action string, force bool, profile *store.Profile) (cf.M, error) {
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
 	if action == "stop" || action == "restart" {
@@ -358,16 +356,16 @@ func (r *Runner) Action(ctx context.Context, action string, force bool) (cf.M, e
 		r.timer.Stop()
 		r.timer = nil
 	}
-	e := r.start(ctx, force, false)
+	e := r.start(ctx, force, profile)
 	return r.summary(), e
 }
 
-func (r *Runner) start(ctx context.Context, force, automatic bool) error {
+func (r *Runner) start(ctx context.Context, force bool, profile *store.Profile) error {
 	if r.closed || r.mode != "manage_and_run" {
 		return &cf.Error{Status: 409, Code: "MANAGE_ONLY_MODE", Message: "仅管理模式禁止启动", Details: cf.M{}}
 	}
 	r.change("starting", "")
-	e := r.launch(ctx, force, automatic)
+	e := r.launch(ctx, force, profile)
 	if e != nil && r.status == "starting" {
 		r.change("error", e.Error())
 	}
@@ -398,10 +396,16 @@ func (r *Runner) candidates(automatic bool) ([]store.Profile, error) {
 	return ordered, nil
 }
 
-func (r *Runner) checkConnections(ctx context.Context, automatic bool) ([]cf.M, error) {
-	candidates, e := r.candidates(automatic)
-	if e != nil {
-		return nil, e
+func (r *Runner) checkConnections(ctx context.Context, profile *store.Profile) ([]cf.M, error) {
+	var candidates []store.Profile
+	var e error
+	if profile != nil {
+		candidates = []store.Profile{*profile}
+	} else {
+		candidates, e = r.candidates(true)
+		if e != nil {
+			return nil, e
+		}
 	}
 	last := cf.Invalid("请先配置 API 凭据")
 	for _, p := range candidates {
@@ -435,11 +439,11 @@ func (r *Runner) checkConnections(ctx context.Context, automatic bool) ([]cf.M, 
 	return nil, last
 }
 
-func (r *Runner) launch(ctx context.Context, force, automatic bool) error {
+func (r *Runner) launch(ctx context.Context, force bool, profile *store.Profile) error {
 	if e := validate(r.key, r.token); e != nil {
 		return e
 	}
-	conns, e := r.checkConnections(ctx, automatic)
+	conns, e := r.checkConnections(ctx, profile)
 	if e != nil {
 		return e
 	}
@@ -494,7 +498,7 @@ func (r *Runner) launch(ctx context.Context, force, automatic bool) error {
 				return
 			}
 			r.timer = nil
-			_ = r.start(r.m.ctx, false, true)
+			_ = r.start(r.m.ctx, false, nil)
 		})
 		r.timer = retry
 	}()

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { createContext, useContext, useRef, useState } from 'react'
 import { QueryClient, useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 
@@ -8,6 +8,7 @@ export const client = new QueryClient({
 export const prefix = '/api/v1'
 export class ApiError extends Error {
   constructor(
+    readonly status: number,
     readonly code: string,
     message: string,
     readonly details: unknown,
@@ -24,15 +25,22 @@ export function clearSession() {
     requires_setup_token: false,
   })
 }
+type Method = 'GET' | 'POST' | 'PUT' | 'DELETE'
 export async function api<T>(
   path: string,
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  method: Method,
   body?: unknown,
+  options?: { signal?: AbortSignal; profileId?: string },
 ): Promise<T> {
   const response = await fetch(prefix + path, {
     method,
+    signal: options?.signal,
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json', 'X-CF-Panel-Request': '1' },
+    headers: {
+      ...(options?.profileId ? { 'X-CF-Profile-ID': options.profileId } : {}),
+      'Content-Type': 'application/json',
+      'X-CF-Panel-Request': '1',
+    },
     body: JSON.stringify(body),
   })
   if (response.ok) return response.json()
@@ -43,10 +51,45 @@ export async function api<T>(
     response.status === 429
       ? '请求过于频繁，请稍后再试。'
       : data?.error?.message || '请求失败，HTTP ' + response.status
-  throw new ApiError(data?.error?.code, message, data?.error?.details)
+  if (response.status === 409 && data?.error?.code === 'PROFILE_MISMATCH') {
+    void reloadProfiles().catch((error: Error) => toast.error(error.message))
+  }
+  throw new ApiError(response.status, data?.error?.code, message, data?.error?.details)
 }
-export function useGet<T>(path: string, scope?: string) {
-  return useQuery({ queryKey: [path, scope], queryFn: () => api<T>(path, 'GET'), enabled: !!path })
+export const ProfileScope = createContext('')
+export function useProfileApi() {
+  const key = useContext(ProfileScope)
+  const profileId = key.split(':')[0]
+  return <T>(path: string, method: Method, body?: unknown, signal?: AbortSignal) =>
+    api<T>(path, method, body, { profileId, signal })
+}
+export function useGet<T>(path: string, profileKey?: string, signal?: AbortSignal) {
+  return useQuery({
+    queryKey: [path, profileKey],
+    queryFn: ({ signal: querySignal }) =>
+      api<T>(path, 'GET', undefined, {
+        signal: signal ? AbortSignal.any([signal, querySignal]) : querySignal,
+        profileId: profileKey?.split(':')[0],
+      }),
+    enabled: !!path,
+  })
+}
+
+const scoped = { predicate: (q: { queryKey: readonly unknown[] }) => !!q.queryKey[1] }
+export async function refreshWorkspace() {
+  await client.cancelQueries(scoped)
+  await client.invalidateQueries(scoped)
+}
+export async function reloadProfiles() {
+  await client.cancelQueries(scoped)
+  try {
+    await client.cancelQueries({ queryKey: [profilesPath] })
+    await client.refetchQueries({ queryKey: [profilesPath] }, { throwOnError: true })
+  } catch {
+    throw new Error('刷新凭据列表失败，请重试或重新加载页面。')
+  }
+  client.removeQueries({ ...scoped, type: 'inactive' })
+  await client.invalidateQueries(scoped)
 }
 export function useAction() {
   const [busy, setBusy] = useState(false)

@@ -45,10 +45,14 @@ func (s *Server) state(k cf.Key, c cf.Config) (M, error) {
 }
 
 func (s *Server) readConfig(q *request) (any, error) {
-	c, _, e := s.client("")
+	c, _, e := s.resolve(q, false)
 	if e != nil {
 		return nil, e
 	}
+	return s.configState(q, c)
+}
+
+func (s *Server) configState(q *request, c *cf.Client) (any, error) {
 	live, e := c.Config(q.Context(), q.key)
 	if e != nil {
 		return nil, e
@@ -172,7 +176,7 @@ func (s *Server) previewBackup(q *request) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	c, _, e := s.client("")
+	c, _, e := s.resolve(q, false)
 	if e != nil {
 		return nil, e
 	}
@@ -199,7 +203,7 @@ func (s *Server) previewBackup(q *request) (any, error) {
 func (s *Server) mutate(q *request) (any, error) {
 	k := q.key
 	defer s.lock(k)()
-	c, _, e := s.client("")
+	c, _, e := s.resolve(q, q.Method == "PUT" || q.PathValue("backup") != "")
 	if e != nil {
 		return nil, e
 	}

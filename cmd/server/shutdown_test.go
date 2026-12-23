@@ -5,12 +5,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
+
+	"cf-tunnel-panel/internal/testutil/fakecloudflare"
 
 	cf "cf-tunnel-panel/internal/cloudflare"
 )
@@ -28,6 +31,8 @@ func TestShutdownWithSSE(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
+	upstream := httptest.NewServer(fakecloudflare.New())
+	defer upstream.Close()
 	dir := t.TempDir()
 	listener, e := net.Listen("tcp", "127.0.0.1:0")
 	must(e)
@@ -38,6 +43,7 @@ func TestShutdownWithSSE(t *testing.T) {
 	cmd := exec.Command(executable, "-test.run=^TestShutdownWithSSE$")
 	cmd.Env = []string{
 		"PANEL_SHUTDOWN_TEST=child",
+		"PANEL_CF_API_BASE_URL=" + upstream.URL + "/client/v4",
 		"PANEL_LISTEN_ADDR=" + addr,
 		"PANEL_DATA_DIR=" + dir,
 		"GORACE=atexit_sleep_ms=0",
@@ -77,6 +83,27 @@ func TestShutdownWithSSE(t *testing.T) {
 	must(resp.Body.Close())
 	if resp.StatusCode != 201 {
 		t.Fatalf("初始化失败 %d", resp.StatusCode)
+	}
+	base := url + "/cloudflare/profiles"
+	req, e = http.NewRequest("POST", base, bytes.NewReader(cf.JSON(cf.M{"name": "test", "api_token": "no-dns"})))
+	must(e)
+	req.Header.Set("X-CF-Panel-Request", "1")
+	req.Header.Set("Content-Type", "application/json")
+	created, e := client.Do(req)
+	if e != nil {
+		t.Fatal(e)
+	}
+	must(created.Body.Close())
+	if created.StatusCode != 201 {
+		t.Fatal(created.StatusCode)
+	}
+	list, e := client.Get(url + "/accounts/11111111111111111111111111111111/tunnels")
+	if e != nil {
+		t.Fatal(e)
+	}
+	must(list.Body.Close())
+	if list.StatusCode != 200 {
+		t.Fatal(list.StatusCode)
 	}
 	stream, e := client.Get(url + "/accounts/11111111111111111111111111111111/tunnels/tun1/runner/logs/stream")
 	if e != nil {

@@ -3,7 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { ChevronDown, Copy, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { api, client, encode, useAction, useGet } from './api'
+import { useProfileApi, client, encode, useAction, useGet } from './api'
 import { Art, Cloudflare } from './art'
 import { Rules } from './rules'
 import { Backups } from './changes'
@@ -30,15 +30,15 @@ import {
 } from './shared'
 import type { Detail, Probe, Rule, Runner, Tunnel, Zone } from './types'
 
-type Props = { base: string; profileId: string; tunnels: Tunnel[]; zones: Zone[] }
-export default function TunnelDetail({ base, profileId, tunnels, zones }: Props) {
+type Props = { base: string; profileKey: string; tunnels: Tunnel[]; zones: Zone[] }
+export default function TunnelDetail({ base, profileKey, tunnels, zones }: Props) {
   const { tunnelId } = useParams()
   const url = base + '/' + encode(tunnelId ?? '')
-  const q = useGet<Detail>(url, profileId)
+  const q = useGet<Detail>(url, profileKey)
   const status = useCallback(
     (runner: Runner) =>
-      client.setQueryData<Detail>([url, profileId], (old) => old && { ...old, runner }),
-    [url, profileId],
+      client.setQueryData<Detail>([url, profileKey], (old) => old && { ...old, runner }),
+    [url, profileKey],
   )
   const [tab, setTab] = useState('rules')
   const [connections, show] = useState(false)
@@ -112,7 +112,7 @@ export default function TunnelDetail({ base, profileId, tunnels, zones }: Props)
             · {modes[runner.mode]}
           </div>
           <div className="row meta">
-            <Tag>{sources[t.config_src]}</Tag>
+            <Tag>{sources[t.config_src] ?? (t.remote_config ? '远程托管（只读）' : '来源未知')}</Tag>
             <RunnerTag runner={runner} />
             <button
               className="uuid"
@@ -169,7 +169,7 @@ export default function TunnelDetail({ base, profileId, tunnels, zones }: Props)
           <DNS url={url} hash={config.config_hash} readonly={config.readonly} />
         </TabsContent>
         <TabsContent value="local">
-          {t.config_src === 'local' ? (
+          {t.config_src !== 'cloudflare' ? (
             <Remote data={t} />
           ) : (
             <Local url={url} data={t} runner={runner} onStatus={status} />
@@ -198,6 +198,7 @@ function Probes({
   reload: () => Promise<void>
 }) {
   const { run, busy } = useAction()
+  const api = useProfileApi()
   const [report, setReport] = useState<Probe>()
   const [results, set] = useState<Record<number, Probe['results'][number]>>({})
   function probe(

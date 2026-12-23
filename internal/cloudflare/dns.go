@@ -51,7 +51,7 @@ func (c *Client) Zones(ctx context.Context, account string) ([]M, error) {
 		}
 		out = append(
 			out,
-			M{"id": z["id"], "name": c.Red.Clean(Str(z, "name")), "status": z["status"], "account_id": id},
+			M{"id": z["id"], "name": Str(z, "name"), "status": z["status"], "account_id": id},
 		)
 	}
 	return out, nil

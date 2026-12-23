@@ -48,6 +48,29 @@ func scenario(w http.ResponseWriter, r *http.Request, path, token string) bool {
 		ok(w, []M{{"tun_type": "warp_connector", "name": "policy-secret"}, {"tun_type": "cfd_tunnel"}})
 	case strings.HasSuffix(path, "/cfd_tunnel"):
 		switch token {
+		case "mixed-page":
+			invalid := M{"id": "../bad", "name": "policy-secret"}
+			rows := []M{invalid, invalid, {"id": "tun1"}}
+			pageNo := 1
+			if r.URL.Query().Get("page") == "2" {
+				pageNo = 2
+				rows = []M{{"id": "tun2"}}
+			}
+			send(
+				w,
+				200,
+				M{
+					"success": true,
+					"result":  rows,
+					"result_info": M{
+						"page":        pageNo,
+						"per_page":    3,
+						"count":       len(rows),
+						"total_pages": 2,
+						"total_count": 4,
+					},
+				},
+			)
 		case "null-list":
 			ok(w, nil)
 		case "warp":
@@ -87,14 +110,28 @@ func policy(w http.ResponseWriter, r *http.Request, path, token string) {
 		reject(w, 403)
 		return
 	}
+	restriction := M{"key": "scope", "value": "restricted"}
 	if strings.HasSuffix(path, "/permission_groups") {
-		page(w, r, []M{
+		groups := []M{
 			{"id": "tw", "name": "Cloudflare One Connector: cloudflared Write"},
 			{"id": "dw", "name": "DNS Write"},
 			{"id": "tr", "name": "Cloudflare Tunnel Read"},
 			{"id": "dr", "name": "DNS Read"},
-			{"id": "unknown", "name": "Other DNS Write"},
-		})
+			{"id": "user", "name": "API Tokens Read", "scopes": []string{"com.cloudflare.api.user"}},
+			{"id": "settings", "name": "Account Settings Read"},
+			{"id": "account-token", "name": "Account API Tokens Read"},
+			{"id": "zone", "name": "Zone Read"},
+			{"id": "unrelated", "name": "Other DNS Write"},
+		}
+		switch token {
+		case "catalog-tunnel-meta":
+			groups[0]["meta"] = restriction
+		case "catalog-dns-meta":
+			groups[1]["meta"] = restriction
+		case "catalog-extra":
+			groups[1]["constraints"] = restriction
+		}
+		page(w, r, groups)
 		return
 	}
 	const account = "com.cloudflare.api.account."
@@ -103,7 +140,50 @@ func policy(w http.ResponseWriter, r *http.Request, path, token string) {
 	rules := []M{tunnel, dns}
 	detail := M{"id": "fake-token-id", "status": "active", "secret": "policy-secret"}
 	switch token {
-	case "account-token", "allow", "many", "no-groups":
+	case "account-token", "allow", "many", "no-groups", "catalog-tunnel-meta", "catalog-dns-meta", "catalog-extra":
+	case "tunnel-meta":
+		tunnel["permission_groups"] = []M{{"id": "tw", "meta": restriction}}
+	case "dns-meta":
+		dns["permission_groups"] = []M{{"id": "dw", "meta": restriction}}
+	case "extra-constraint":
+		tunnel["permission_groups"] = []M{{"id": "tw", "restriction": restriction}}
+	case "empty-groups":
+		dns["permission_groups"] = []M{}
+	case "malformed-groups":
+		dns["permission_groups"] = []any{true}
+	case "unknown-resource":
+		dns["resources"] = M{"com.cloudflare.api.custom.*": "*"}
+	case "malformed-condition":
+		detail["condition"] = false
+	case "real-write", "real-read":
+		detail["condition"] = nil
+		tunnel["condition"] = nil
+		dns["condition"] = M{}
+		if token == "real-read" {
+			tunnel["permission_groups"] = []M{{"id": "tr"}}
+			dns["permission_groups"] = []M{{"id": "dr"}}
+		}
+		rules = append(
+			rules,
+			M{
+				"effect":            "allow",
+				"resources":         M{"com.cloudflare.api.user.user_id": "*", "com.cloudflare.api.user.*": "*"},
+				"permission_groups": []M{{"id": "user", "name": "API Tokens Read", "meta": nil}},
+			},
+			M{
+				"effect":            "allow",
+				"resources":         M{account + "*": "*"},
+				"permission_groups": []M{{"id": "settings", "meta": M{}}, {"id": "account-token"}},
+			},
+			M{
+				"effect":            "allow",
+				"resources":         M{account + "zone.*": "*"},
+				"permission_groups": []M{{"id": "zone"}, {"id": "unrelated"}},
+			},
+		)
+	case "user-only":
+		tunnel["resources"] = M{"com.cloudflare.api.user.*": "*"}
+		dns["resources"] = M{"com.cloudflare.api.user.user_id": "*"}
 	case "readonly":
 		tunnel["permission_groups"] = []M{{"id": "tr"}}
 		dns["permission_groups"] = []M{{"id": "dr"}}

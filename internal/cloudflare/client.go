@@ -55,7 +55,6 @@ type Client struct {
 }
 
 func New(base, token string, r *crypto.Redactor) *Client {
-	r.Add(token)
 	return &Client{
 		base: strings.TrimRight(base, "/"), token: token,
 		http: &http.Client{
@@ -184,7 +183,10 @@ func (c *Client) ListPage(ctx context.Context, path string, q url.Values, perPag
 	if e != nil {
 		return nil, e
 	}
-	if rows == nil || len(rows) == 0 && (r.Info.Total > 0 || r.Info.Pages > 1) ||
+	if rows == nil {
+		return []M{}, nil
+	}
+	if len(rows) == 0 && (r.Info.Total > 0 || r.Info.Pages > 1) ||
 		r.Info.Count != nil && *r.Info.Count != len(rows) {
 		return nil, Upstream("分页响应无效")
 	}
@@ -192,7 +194,7 @@ func (c *Client) ListPage(ctx context.Context, path string, q url.Values, perPag
 }
 
 func (c *Client) List(ctx context.Context, path string, q url.Values) ([]M, error) {
-	result, e := c.list(ctx, path, q)
+	result, e := c.list(ctx, path, q, strictPages)
 	if e != nil {
 		return nil, e
 	}
@@ -203,14 +205,22 @@ func (c *Client) List(ctx context.Context, path string, q url.Values) ([]M, erro
 }
 
 func (c *Client) ListTolerant(ctx context.Context, path string, q url.Values) (ListResult, error) {
-	return c.list(ctx, path, q)
+	return c.list(ctx, path, q, displayPages)
 }
 
-func (c *Client) list(ctx context.Context, path string, q url.Values) (ListResult, error) {
+type paginationMode uint8
+
+const (
+	strictPages paginationMode = iota
+	displayPages
+)
+
+func (c *Client) list(ctx context.Context, path string, q url.Values, mode paginationMode) (ListResult, error) {
 	const perPage = 50
 	result := ListResult{Items: []M{}, Warning: "隧道列表响应不完整，请稍后刷新。"}
 	seen := map[string]bool{}
 	total, pages := 0, 0
+	duplicate := false
 	for page := 1; page <= 10000; page++ {
 		chunk, r, e := c.listPage(ctx, path, q, page, perPage)
 		if e != nil {
@@ -221,7 +231,7 @@ func (c *Client) list(ctx context.Context, path string, q url.Values) (ListResul
 		if chunk == nil {
 			return result, nil
 		}
-		duplicate := false
+		before := len(result.Items)
 		for _, row := range chunk {
 			key := Str(row, "id")
 			if key == "" {
@@ -234,7 +244,10 @@ func (c *Client) list(ctx context.Context, path string, q url.Values) (ListResul
 			seen[key] = true
 			result.Items = append(result.Items, row)
 		}
-		if duplicate || i.Count != nil && *i.Count != len(chunk) {
+		if i.Count != nil && *i.Count != len(chunk) {
+			return result, nil
+		}
+		if duplicate && mode == strictPages || len(chunk) > 0 && len(result.Items) == before {
 			return result, nil
 		}
 		effectivePerPage := perPage
@@ -246,7 +259,7 @@ func (c *Client) list(ctx context.Context, path string, q url.Values) (ListResul
 		if len(chunk) > 0 && more {
 			continue
 		}
-		if page < pages || len(result.Items) < total || len(chunk) == 0 && page > 1 && page == pages {
+		if duplicate || page < pages || len(result.Items) < total || len(chunk) == 0 && page > 1 && page == pages {
 			return result, nil
 		}
 		result.Complete = true
@@ -286,8 +299,8 @@ func (c *Client) Connections(ctx context.Context, k Key) ([]M, error) {
 			out = append(
 				out,
 				M{
-					"id":                   c.Red.Clean(Str(v, "id")),
-					"client_id":            c.Red.Clean(Str(r, "id")),
+					"id":                   Str(v, "id"),
+					"client_id":            Str(r, "id"),
 					"client_version":       c.Red.Clean(Str(r, "version")),
 					"origin_ip":            c.Red.Clean(Str(v, "origin_ip")),
 					"colo_name":            c.Red.Clean(Str(v, "colo_name")),

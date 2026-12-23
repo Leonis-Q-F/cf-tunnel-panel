@@ -126,6 +126,11 @@ func TestPermissions(t *testing.T) {
 	p := newPanel(t, true)
 	const pending = "read_write_unconfirmed"
 	for _, test := range []struct{ key, accounts, zones, tunnel, dns string }{
+		{"real-write", "readable", "readable", "read_write", "read_write"},
+		{"real-read", "readable", "readable", "read_only", "read_only"},
+		{"user-only", "readable", "readable", "read_only", "read_only"},
+		{"null-list", "readable", "readable", pending, pending},
+		{"null-dns", "readable", "readable", pending, pending},
 		{"no-dns", "readable", "readable", pending, "denied"},
 		{"no-tunnels", "readable", "readable", "denied", pending},
 		{"no-accounts", "denied", "readable", pending, pending},
@@ -180,7 +185,12 @@ func TestPermissions(t *testing.T) {
 			}
 		})
 	}
-	for _, key := range []string{"forbidden-detail", "no-groups", "wrong-name", "bad-effect", "condition", "conditional", "nested", "mismatch", "unknown-group", "inactive", "disabled", "bad-id"} {
+	for _, key := range []string{
+		"forbidden-detail", "no-groups", "wrong-name", "bad-effect", "condition", "conditional", "nested", "mismatch",
+		"unknown-group", "inactive", "disabled", "bad-id", "tunnel-meta", "dns-meta", "extra-constraint",
+		"catalog-tunnel-meta", "catalog-dns-meta", "catalog-extra", "empty-groups", "malformed-groups",
+		"unknown-resource", "malformed-condition",
+	} {
 		p.rotate(key)
 		v := p.call("POST", profiles+"/"+p.id+"/verify", nil, 200)
 		equal(t, v["warnings"], []string{})
@@ -266,4 +276,68 @@ func TestStrictTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMixedTunnelPages(t *testing.T) {
+	p := newPanel(t, true)
+	p.rotate("mixed-page")
+	r := p.call("GET", tunnels, nil, 200)
+	items := cf.Array(r["items"])
+	equal(t, len(items), 2)
+	equal(t, cf.Obj(items[0])["id"], "tun1")
+	equal(t, cf.Obj(items[1])["id"], "tun2")
+	equal(t, r["list_complete"], false)
+	if !strings.Contains(string(cf.JSON(r["warnings"])), "已跳过标识无效的隧道") {
+		t.Fatal("未报告跳过无效隧道")
+	}
+}
+
+func TestMalformedTunnelAccounts(t *testing.T) {
+	p := newPanel(t, true)
+	p.rotate("malformed")
+	for _, digit := range []string{"2", "3"} {
+		result := p.call("GET", "/accounts/"+strings.Repeat(digit, 32)+"/tunnels", nil, 200)
+		equal(t, len(cf.Array(result["items"])), 0)
+		equal(t, result["list_complete"], digit == "3")
+	}
+	v := p.call("POST", profiles+"/"+p.id+"/verify", nil, 200)
+	equal(t, cf.Obj(cf.Array(v["permissions"])[2])["readable"], 2)
+}
+
+func TestProfileTokenDoesNotChangeResourceIDs(t *testing.T) {
+	p := newPanel(t, true)
+	create := p.call("POST", profiles, M{"name": "inactive", "api_token": "tun", "set_active": false}, 201)
+	path := profiles + "/" + cf.Str(cf.Obj(create["profile"]), "id")
+	verify := func() {
+		t.Helper()
+		items := cf.Array(p.call("GET", tunnels, nil, 200)["items"])
+		ids := map[string]bool{}
+		for _, item := range items {
+			ids[cf.Str(cf.Obj(item), "id")] = true
+		}
+		for _, id := range []string{"tun1", "tun2", "tun3"} {
+			if !ids[id] {
+				t.Fatalf("隧道 %s 丢失", id)
+			}
+		}
+		detail := cf.Obj(p.call("GET", tunnel, nil, 200)["tunnel"])
+		equal(t, detail["id"], "tun1")
+		equal(t, cf.Obj(cf.Array(detail["connectors"])[0])["id"], "conn1")
+		created := p.call("POST", tunnels, M{"name": "new"}, 201)
+		equal(t, strings.HasPrefix(cf.Str(cf.Obj(created["tunnel"]), "id"), "tun"), true)
+		v := p.call("POST", profiles+"/"+p.id+"/verify", nil, 200)
+		equal(t, v["token_id"], "fake-token-id")
+		equal(t, cf.Obj(cf.Array(v["accounts"])[0])["id"], account)
+		equal(t, cf.Obj(cf.Array(v["zones"])[0])["id"], "z1")
+		equal(t, cf.Obj(v["capabilities"])["tunnels_readable"], true)
+	}
+	verify()
+	for _, key := range []string{"conn", "111", "fake", "z1", "tun"} {
+		p.call("PUT", path, M{"api_token": key}, 200)
+		verify()
+	}
+	p.call("DELETE", path, nil, 200)
+	verify()
+	v := p.call("PUT", profiles+"/"+p.id, M{"name": "tun-conn-111-fake-z1"}, 200)
+	equal(t, cf.Obj(v["profile"])["name"], "tun-conn-111-fake-z1")
 }

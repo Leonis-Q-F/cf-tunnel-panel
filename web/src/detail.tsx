@@ -25,7 +25,7 @@ import {
   TextField,
   hasProbeTargets,
   modes,
-  sources,
+  sourceLabel,
   value,
 } from './shared'
 import type { Detail, Probe, Rule, Runner, Tunnel, Zone } from './types'
@@ -112,7 +112,7 @@ export default function TunnelDetail({ base, profileKey, tunnels, zones }: Props
             · {modes[runner.mode]}
           </div>
           <div className="row meta">
-            <Tag>{sources[t.config_src] ?? (t.remote_config ? '远程托管（只读）' : '来源未知')}</Tag>
+            <Tag>{sourceLabel(t)}</Tag>
             <RunnerTag runner={runner} />
             <button
               className="uuid"

@@ -1,7 +1,18 @@
+import type { UseQueryResult } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Plus } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, encode, profilesPath, reloadProfiles, refreshWorkspace, useAction, useGet } from './api'
+import {
+  api,
+  encode,
+  profilesPath,
+  profileAction,
+  retryProfiles,
+  reloadProfiles,
+  refreshWorkspace,
+  useAction,
+  useGet,
+} from './api'
 import {
   Blank,
   Btn,
@@ -15,7 +26,7 @@ import {
   TokenNote,
   value,
 } from './shared'
-import type { Info, Profile, PermissionResult, Verification } from './types'
+import type { Info, Items, Profile, PermissionResult, Verification } from './types'
 import { Timeline } from './dashboard'
 
 function Password() {
@@ -168,7 +179,8 @@ type DialogState =
   | { kind: '编辑'; profile?: Profile }
   | { kind: '删除'; profile: Profile }
   | { kind: '验证'; profile: Profile; data: Verification }
-export default function Settings({ profiles }: { profiles: Profile[] }) {
+export default function Settings({ profiles }: { profiles: UseQueryResult<Items<Profile>> }) {
+  const activeId = profiles.data?.items.find((p) => p.is_active)?.id
   const { data: info, error, refetch } = useGet<Info>('/system/info')
   const [dialog, show] = useState<DialogState>()
   const { run, busy } = useAction()
@@ -176,7 +188,7 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
   const p = dialog?.profile
   const url = (p: Profile) => profilesPath + '/' + encode(p.id)
   const save = async (path: string, method: 'POST' | 'PUT' | 'DELETE', body?: object) => {
-    await api(path, method, body)
+    await profileAction(path, method, body)
     close()
     await reloadProfiles()
     toast.success('凭据已更新')
@@ -195,8 +207,19 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
         <div className="note">
           <TokenNote />
         </div>
-        {!profiles.length && <Blank>尚未添加管理凭据</Blank>}
-        {profiles.map((profile) => (
+        {profiles.isPending && <p role="status">正在读取凭据…</p>}
+        {profiles.isError && (
+          <Notice error>
+            <div className="row">
+              凭据列表读取失败，请重试。
+              <Btn size="sm" onClick={retryProfiles}>
+                重试
+              </Btn>
+            </div>
+          </Notice>
+        )}
+        {profiles.isSuccess && !profiles.data.items.length && <Blank>尚未添加管理凭据</Blank>}
+        {profiles.data?.items.map((profile) => (
           <div className="row item" key={profile.id}>
             <div className="grow">
               <strong>{profile.name}</strong> {profile.is_active && <Tag tone="good">使用中</Tag>}
@@ -218,9 +241,17 @@ export default function Settings({ profiles }: { profiles: Profile[] }) {
               disabled={busy}
               onClick={() =>
                 void run(async () => {
-                  const data = await api<Verification>(url(profile) + '/verify', 'POST', {})
+                  const data = await profileAction<Verification>(url(profile) + '/verify', 'POST', {})
                   show({ kind: '验证', profile, data })
-                  if (data.is_active ?? profile.is_active) await refreshWorkspace()
+                  const active = data.is_active ?? profile.is_active
+                  if (
+                    active !== profile.is_active ||
+                    (data.profile_id && data.profile_id !== activeId)
+                  ) {
+                    await reloadProfiles()
+                  } else if (active) {
+                    await refreshWorkspace()
+                  }
                 })
               }
             >

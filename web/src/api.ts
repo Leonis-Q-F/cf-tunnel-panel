@@ -52,7 +52,7 @@ export async function api<T>(
       ? '请求过于频繁，请稍后再试。'
       : data?.error?.message || '请求失败，HTTP ' + response.status
   if (response.status === 409 && data?.error?.code === 'PROFILE_MISMATCH') {
-    void reloadProfiles().catch((error: Error) => toast.error(error.message))
+    retryProfiles()
   }
   throw new ApiError(response.status, data?.error?.code, message, data?.error?.details)
 }
@@ -90,6 +90,21 @@ export async function reloadProfiles() {
   }
   client.removeQueries({ ...scoped, type: 'inactive' })
   await client.invalidateQueries(scoped)
+}
+export function retryProfiles() {
+  void reloadProfiles().catch((error: Error) => toast.error(error.message))
+}
+export async function profileAction<T>(path: string, method: Exclude<Method, 'GET'>, body?: object) {
+  try {
+    return await api<T>(path, method, body)
+  } finally {
+    const audit = {
+      predicate: ({ queryKey }: { queryKey: readonly unknown[] }) =>
+        typeof queryKey[0] === 'string' && queryKey[0].startsWith('/audit?'),
+    }
+    await client.cancelQueries(audit)
+    void client.invalidateQueries(audit)
+  }
 }
 export function useAction() {
   const [busy, setBusy] = useState(false)

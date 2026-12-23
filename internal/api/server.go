@@ -66,7 +66,7 @@ func (s *Server) init() error {
 		return e
 	}
 	for _, p := range profiles {
-		s.red.Add(p.Token)
+		s.red.SetProfile(p.ID, p.Token)
 	}
 	s.red.Add(s.cfg.MasterKey, s.cfg.AdminPassword)
 	if e = s.bootstrap(); e != nil {

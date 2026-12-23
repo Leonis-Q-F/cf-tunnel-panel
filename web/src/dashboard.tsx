@@ -3,7 +3,7 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Activity, Box, ChevronRight, KeyRound, Plus, RefreshCw, Server, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, ApiError, encode, refresh, useProfileApi, useAction, useGet } from './api'
+import { api, ApiError, encode, refresh, retryProfiles, useProfileApi, useAction, useGet } from './api'
 import {
   Blank,
   Btn,
@@ -23,6 +23,8 @@ import {
   date,
   health,
   modes,
+  displaySource,
+  sourceLabel,
   sources,
   tones,
   value,
@@ -216,7 +218,7 @@ export function listStatus(
   active: boolean,
   selected: boolean,
 ): ListStatus | undefined {
-  if (profiles.error) return { message: '凭据列表读取失败，请重试。', retry: profiles.refetch }
+  if (profiles.error) return { message: '凭据列表读取失败，请重试。', retry: retryProfiles }
   if (profiles.isPending) return { message: '正在读取凭据…', loading: true }
   if (!active) return { message: '尚未启用 Cloudflare 凭据。' }
   if (accounts.error)
@@ -235,6 +237,14 @@ export function listStatus(
   }
   if (tunnels.isPending) return { message: '正在读取隧道…', loading: true }
 }
+function authorization(profiles: UseQueryResult<Items<Profile>>, authorized: boolean) {
+  if (profiles.isPending) return '读取中…'
+  if (profiles.isError) return profiles.data ? '刷新失败' : '读取失败'
+  if (!profiles.data.items.length) return '未配置'
+  if (!profiles.data.items.some((p) => p.is_active)) return '未启用'
+  return authorized ? '已授权' : '待验证'
+}
+
 type DashboardProps = {
   statusInfo?: ListStatus
   account?: Account
@@ -244,7 +254,7 @@ type DashboardProps = {
   reliable: boolean
   items: Tunnel[]
   base: string
-  profile?: Profile
+  profiles: UseQueryResult<Items<Profile>>
   create: () => void
   loading: boolean
   accountCount?: number
@@ -260,7 +270,7 @@ export function Dashboard({
   reliable,
   items,
   base,
-  profile,
+  profiles,
   create,
   loading,
   accountCount,
@@ -285,7 +295,7 @@ export function Dashboard({
         (t) =>
           (t.name + ' ' + t.id).toLowerCase().includes(search.trim().toLowerCase()) &&
           (!status || status === t.status) &&
-          (!src || src === t.config_src) &&
+          (!src || src === displaySource(t)) &&
           (!mode || mode === t.runner?.mode),
       )
   const local = items.filter((t) => t.runner?.mode === 'manage_and_run').length
@@ -323,7 +333,7 @@ export function Dashboard({
               <KeyRound />
               API 授权
             </h3>
-            <strong>{profile ? (authorized ? '已授权' : '待验证') : '未配置'}</strong>
+            <strong>{authorization(profiles, authorized)}</strong>
             <p>
               {accountCount ?? '—'} 个授权账号 {zoneCount ?? '—'} 个域名
             </p>
@@ -436,9 +446,11 @@ export function Dashboard({
             tunnels.isSuccess &&
             base && (
               <div className="stack text-center">
-                <h3>{tunnels.data.list_complete === false ? '列表读取不完整' : '暂无隧道'}</h3>
+                <h3 className="justify-center">
+                  {tunnels.data.list_complete === false ? '列表读取不完整' : '暂无隧道'}
+                </h3>
                 <p>
-                  当前凭据 {profile?.name} · 账号 {account?.name} <code>{account?.id}</code>
+                  当前凭据 {tunnels.data.profile_name} · 账号 {account?.name} <code>{account?.id}</code>
                 </p>
                 {multiple && <p>请通过左侧账号菜单切换账号后查看。</p>}
                 <div className="row justify-center">
@@ -483,10 +495,7 @@ export function Dashboard({
                       </td>
                       {!overview && (
                         <td>
-                          <Tag>
-                            {sources[t.config_src] ??
-                              (t.remote_config ? '远程托管（只读）' : '来源未知')}
-                          </Tag>
+                          <Tag>{sourceLabel(t)}</Tag>
                         </td>
                       )}
                       <td>

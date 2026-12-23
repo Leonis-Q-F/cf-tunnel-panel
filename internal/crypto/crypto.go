@@ -104,8 +104,22 @@ func Verify(p, h string) bool {
 }
 
 type Redactor struct {
-	mu      sync.RWMutex
-	secrets map[string]bool
+	mu       sync.RWMutex
+	secrets  map[string]bool
+	profiles map[string]string
+}
+
+func (r *Redactor) SetProfile(id, token string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if token == "" {
+		delete(r.profiles, id)
+		return
+	}
+	if r.profiles == nil {
+		r.profiles = map[string]string{}
+	}
+	r.profiles[id] = token
 }
 
 func (r *Redactor) Add(values ...string) {
@@ -145,6 +159,11 @@ var (
 func (r *Redactor) Known(value string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	for _, token := range r.profiles {
+		if token == value {
+			return true
+		}
+	}
 	return r.secrets[value]
 }
 
@@ -218,6 +237,9 @@ func (r *Redactor) Clean(s string) string {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	for _, token := range r.profiles {
+		s = strings.ReplaceAll(s, token, "[REDACTED]")
+	}
 	for key := range r.secrets {
 		s = strings.ReplaceAll(s, key, "[REDACTED]")
 	}

@@ -276,15 +276,12 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
       <div className={collapsed ? 'layout collapsed' : 'layout'}>
         <aside>{sidebar}</aside>
         <main>
-          {location.pathname === '/settings' && (
-            <Failure error={profiles.error} retry={profiles.refetch} />
-          )}
           <Failure error={zones.error} retry={zones.refetch} />
           <Notice>{[accounts.data?.warning, zones.data?.warning].filter(Boolean).join(' ')}</Notice>
           <Suspense fallback={<Loading />}>
             <ProfileScope.Provider value={profileKey}>
               <Routes>
-                <Route path="/settings" element={<Settings profiles={profiles.data?.items ?? []} />} />
+                <Route path="/settings" element={<Settings profiles={profiles} />} />
                 {['/', '/tunnels'].map((path) => (
                   <Route
                     key={path}
@@ -300,7 +297,7 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
                         items={items}
                         base={base}
                         reliable={!!tunnels.data}
-                        profile={profile}
+                        profiles={profiles}
                         create={openCreate}
                         loading={tunnels.isLoading}
                         accountCount={accounts.data?.items?.length}

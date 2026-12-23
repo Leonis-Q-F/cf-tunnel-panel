@@ -51,9 +51,10 @@ func (s *Server) summary(k cf.Key, t M, result connections) (M, string) {
 		"remote_config": t["config_src"] == "cloudflare" ||
 			cf.Str(t, "config_src") == "" && t["remote_config"] == true,
 	}
-	for _, field := range []string{"name", "status", "config_src", "created_at", "conns_active_at", "conns_inactive_at"} {
-		m[field] = s.red.Clean(cf.Str(t, field))
+	for _, field := range []string{"status", "config_src", "created_at", "conns_active_at", "conns_inactive_at"} {
+		m[field] = cf.Str(t, field)
 	}
+	m["name"] = s.red.Clean(cf.Str(t, "name"))
 	return m, warning
 }
 
@@ -121,7 +122,7 @@ func (s *Server) listTunnels(q *request, c *cf.Client, base, name string) (any, 
 	valid := []M{}
 	for _, t := range list.Items {
 		id := cf.Str(t, "id")
-		if !cf.Valid(id) || s.red.Clean(id) != id {
+		if !cf.Valid(id) {
 			continue
 		}
 		keys = append(keys, cf.Key{Account: q.key.Account, Tunnel: id})
@@ -176,7 +177,7 @@ func (s *Server) tunnels(q *request) (any, error) {
 		return nil, e
 	}
 	q.key.Tunnel = cf.Str(t, "id")
-	if !cf.Valid(q.key.Tunnel) || s.red.Clean(q.key.Tunnel) != q.key.Tunnel {
+	if !cf.Valid(q.key.Tunnel) {
 		return nil, cf.Upstream("隧道 ID 无效")
 	}
 	save := q.body["save_tunnel_token"] == true
@@ -206,7 +207,7 @@ func (s *Server) tunnel(q *request) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	if cf.Str(t, "id") != k.Tunnel || s.red.Clean(k.Tunnel) != k.Tunnel {
+	if cf.Str(t, "id") != k.Tunnel {
 		return nil, cf.Upstream("隧道 ID 不匹配")
 	}
 	m, _ := s.summary(k, t, lookup(ctx, c, k))

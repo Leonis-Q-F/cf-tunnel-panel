@@ -24,19 +24,58 @@ var knownGroups = map[string]permissionGroup{
 
 type policySet struct {
 	rules  []M
-	groups map[string]permissionGroup
+	groups map[string]M
 }
 
-func unconditional(m M) bool {
-	v, exists := m["condition"]
-	return !exists || Obj(v) != nil && len(Obj(v)) == 0
+func unrestricted(v any) bool {
+	return v == nil || Obj(v) != nil && len(Obj(v)) == 0
+}
+
+func plainGroup(m M, catalog bool) bool {
+	for k, v := range m {
+		switch k {
+		case "id", "name", "description":
+			if _, ok := v.(string); !ok {
+				return false
+			}
+		case "scopes":
+			scopes := Array(v)
+			if !catalog || scopes == nil {
+				return false
+			}
+			for _, item := range scopes {
+				if _, ok := item.(string); !ok {
+					return false
+				}
+			}
+		case "meta", "condition":
+			if !unrestricted(v) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *policySet) group(ref M) (permissionGroup, bool) {
+	entry, ok := s.groups[Str(ref, "id")]
+	name := Str(entry, "name")
+	if !ok || strings.TrimSpace(name) == "" || !plainGroup(entry, true) || !plainGroup(ref, false) {
+		return permissionGroup{}, false
+	}
+	if provided, exists := ref["name"]; exists && provided != name {
+		return permissionGroup{}, false
+	}
+	return knownGroups[name], true
 }
 
 func (c *Client) inspect(ctx context.Context, base, id string) *policySet {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	detail, e := c.Get(ctx, base+id)
-	if e != nil || detail["status"] != "active" || detail["id"] != id || !unconditional(detail) ||
+	if e != nil || detail["status"] != "active" || detail["id"] != id || !unrestricted(detail["condition"]) ||
 		len(Array(detail["policies"])) == 0 {
 		return nil
 	}
@@ -44,15 +83,13 @@ func (c *Client) inspect(ctx context.Context, base, id string) *policySet {
 	if e != nil || len(catalog) == 0 {
 		return nil
 	}
-	set := &policySet{groups: map[string]permissionGroup{}}
+	set := &policySet{groups: map[string]M{}}
 	for _, entry := range catalog {
 		key := Str(entry, "id")
 		if !Valid(key) {
 			return nil
 		}
-		if g, ok := knownGroups[Str(entry, "name")]; ok {
-			set.groups[key] = g
-		}
+		set.groups[key] = entry
 	}
 	for _, v := range Array(detail["policies"]) {
 		set.rules = append(set.rules, Obj(v))
@@ -66,6 +103,9 @@ type resource struct {
 }
 
 func matches(key string, target resource, feature string) (bool, bool) {
+	if user, ok := strings.CutPrefix(key, "com.cloudflare.api.user."); ok {
+		return false, user == "*" || Valid(user)
+	}
 	const prefix = "com.cloudflare.api.account."
 	suffix, ok := strings.CutPrefix(key, prefix)
 	if !ok {
@@ -85,29 +125,30 @@ func (s *policySet) access(target resource, feature string) string {
 	allowed, unknown := false, false
 	for _, rule := range s.rules {
 		groups, resources := Array(rule["permission_groups"]), Obj(rule["resources"])
-		if !unconditional(rule) || len(groups) == 0 || len(resources) == 0 {
+		if !unrestricted(rule["condition"]) || len(groups) == 0 || len(resources) == 0 {
 			unknown = true
 			continue
 		}
-		match, write := false, false
+		match, write, ambiguous := false, false, false
 		for key, value := range resources {
 			applies, valid := matches(key, target, feature)
 			if !valid || value != "*" {
-				unknown = true
+				ambiguous = true
 				continue
 			}
 			match = match || applies
 		}
 		for _, raw := range groups {
-			reference := Obj(raw)
-			group, ok := s.groups[Str(reference, "id")]
-			name, named := reference["name"]
-			if !ok || !unconditional(reference) ||
-				named && (name == nil || knownGroups[Str(reference, "name")] != group) {
-				unknown = true
+			group, ok := s.group(Obj(raw))
+			if !ok {
+				ambiguous = true
 				continue
 			}
 			write = write || group.feature == feature && group.write
+		}
+		if ambiguous {
+			unknown = true
+			continue
 		}
 		if rule["effect"] != "allow" {
 			if rule["effect"] == "deny" && match && write {

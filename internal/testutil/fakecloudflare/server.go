@@ -314,8 +314,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sort.Slice(all, func(i, j int) bool { return cf.Str(all[i], "id") < cf.Str(all[j], "id") })
 		switch token {
 		case "malformed":
-			all[0] = M{"id": "../invalid", "name": "policy-secret"}
-			all[1] = M{"id": "tun2", "remote_config": true, "connections": M{"secret": "policy-secret"}}
+			if len(all) > 0 {
+				all[0] = M{"id": "../invalid", "name": "policy-secret"}
+			}
+			if len(all) > 1 {
+				all[1] = M{
+					"id":            "tun2",
+					"name":          "legacy",
+					"remote_config": true,
+					"connections":   M{"secret": "policy-secret"},
+				}
+			}
 		case "timeout-connections":
 			for i := range 12 {
 				all = append(all, M{"id": fmt.Sprint("extra", i)})

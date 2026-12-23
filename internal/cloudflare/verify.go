@@ -147,7 +147,7 @@ func (c *Client) discover(ctx context.Context, zones bool) ([]M, error) {
 	}
 	for i, row := range rows {
 		id := Str(row, "id")
-		if !Valid(id) || c.Red.Clean(id) != id {
+		if !Valid(id) {
 			return []M{}, Upstream("资源标识无效")
 		}
 		m := M{"id": id, "name": c.Red.Clean(Str(row, "name"))}
@@ -156,10 +156,10 @@ func (c *Client) discover(ctx context.Context, zones bool) ([]M, error) {
 			if account == "" {
 				account = Str(row, "account_id")
 			}
-			if account != "" && (!Valid(account) || c.Red.Clean(account) != account) {
+			if account != "" && !Valid(account) {
 				return []M{}, Upstream("区域账号无效")
 			}
-			m["account_id"], m["status"] = account, c.Red.Clean(Str(row, "status"))
+			m["account_id"], m["status"] = account, Str(row, "status")
 		}
 		rows[i] = m
 	}
@@ -194,7 +194,7 @@ func (c *Client) Verify(parent context.Context, account string) (M, error) {
 		return nil, e
 	}
 	id, status := Str(v, "id"), Str(v, "status")
-	if !Valid(id) || c.Red.Clean(id) != id {
+	if !Valid(id) {
 		id = ""
 	}
 	switch status {

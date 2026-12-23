@@ -165,6 +165,13 @@ export const sources: Partial<Record<Tunnel['config_src'], string>> = {
   cloudflare: '远程托管',
   local: '本地配置只读',
 }
+export function displaySource(t: Tunnel) {
+  return !t.config_src && t.remote_config ? 'cloudflare' : t.config_src
+}
+export function sourceLabel(t: Tunnel) {
+  if (displaySource(t) === 'cloudflare' && t.config_src !== 'cloudflare') return '远程托管（只读）'
+  return sources[t.config_src] ?? '来源未知'
+}
 export const tones: Record<Tunnel['status'], Tone> = {
   healthy: 'good',
   degraded: 'warn',

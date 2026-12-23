@@ -50,7 +50,11 @@ func (s *Server) profiles(q *request) (any, error) {
 		}
 		if q.Method == "DELETE" {
 			_, e = s.db.Exec("DELETE FROM cf_credentials WHERE id=?", p.ID)
-			return M{"ok": true}, e
+			if e != nil {
+				return nil, e
+			}
+			s.red.SetProfile(p.ID, "")
+			return M{"ok": true}, nil
 		}
 	}
 	if v, ok := q.body["name"].(string); ok {
@@ -77,9 +81,12 @@ func (s *Server) profiles(q *request) (any, error) {
 		return nil, cf.Invalid("请使用 Cloudflare API 令牌")
 	}
 	p.Updated = time.Now().UTC().Format(time.RFC3339Nano)
-	s.red.Add(p.Token)
-	p.Name = s.red.Clean(p.Name)
-	return M{"profile": view(p)}, s.db.Save(p)
+	p.Name = s.red.Clean(strings.ReplaceAll(p.Name, p.Token, "[REDACTED]"))
+	if e = s.db.Save(p); e != nil {
+		return nil, e
+	}
+	s.red.SetProfile(p.ID, p.Token)
+	return M{"profile": view(p)}, nil
 }
 
 func (s *Server) resolve(q *request, write bool) (*cf.Client, store.Profile, error) {

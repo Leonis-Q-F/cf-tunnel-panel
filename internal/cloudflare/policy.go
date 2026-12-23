@@ -53,7 +53,7 @@ func plainGroup(m M, catalog bool) bool {
 				return false
 			}
 		case "scopes":
-			if !catalog || !validScopes(knownGroups[Str(m, "name")], Array(v)) {
+			if !catalog {
 				return false
 			}
 		case "meta", "condition":
@@ -76,7 +76,12 @@ func (s *policySet) group(ref M) (permissionGroup, bool) {
 	if provided, exists := ref["name"]; exists && provided != name {
 		return permissionGroup{}, false
 	}
-	return knownGroups[name], true
+	group := knownGroups[name]
+	scopes, present := entry["scopes"]
+	if (group.feature != "" || present) && !validScopes(group, Array(scopes)) {
+		return permissionGroup{}, false
+	}
+	return group, true
 }
 
 func (c *Client) inspect(ctx context.Context, base, id string) *policySet {

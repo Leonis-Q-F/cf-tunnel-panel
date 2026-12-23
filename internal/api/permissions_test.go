@@ -131,6 +131,8 @@ func TestPermissions(t *testing.T) {
 	const pending = "read_write_unconfirmed"
 	for _, test := range []struct{ key, accounts, zones, tunnel, dns string }{
 		{"real-write", "readable", "readable", "read_write", "read_write"},
+		{"tunnel-missing-scope", "readable", "readable", pending, pending},
+		{"dns-missing-scope", "readable", "readable", pending, pending},
 		{"real-read", "readable", "readable", "read_only", "read_only"},
 		{"user-only", "readable", "readable", "read_only", "read_only"},
 		{"null-list", "readable", "readable", pending, pending},
@@ -159,6 +161,9 @@ func TestPermissions(t *testing.T) {
 			v := local.call("POST", profiles+"/"+p.id+"/verify", nil, 200)
 			equal(t, v["is_active"], true)
 			equal(t, v["profile_id"], p.id)
+			if strings.HasSuffix(test.key, "-missing-scope") {
+				equal(t, v["policy_inspected"], true)
+			}
 			if test.key == "account-token" {
 				equal(t, v["token_type"], "account")
 			}
@@ -415,6 +420,63 @@ func TestSecretDisplayFields(t *testing.T) {
 		}
 		equal(t, cf.Obj(rows[0])["status"], "unknown")
 	}
+}
+
+func TestSecretDNSHostnames(t *testing.T) {
+	p := newPanel(t, true)
+	const secret = "secret.example.com"
+	upstream := p.c.CloudflareAPIBaseURL + "/accounts/" + account + "/cfd_tunnel/tun1/configurations"
+	rules := []M{{"hostname": secret, "service": "hello_world"}, {"service": "http_status:404"}}
+	p.raw("PUT", upstream, cf.JSON(M{"config": M{"ingress": rules}}), "1", p.url, 200)
+	p.rotate(secret)
+
+	checkInvalid := func(row M) {
+		t.Helper()
+		equal(t, row["status"], "invalid_hostname")
+		equal(t, row["hostname"], "[REDACTED]")
+		equal(t, row["normalized_hostname"], "")
+		equal(t, row["zone_id"], "")
+		equal(t, row["records"], []M{})
+		equal(t, row["can_create_cname"], false)
+	}
+	ingress := p.call("POST", tunnel+"/dns/check", nil, 200)
+	rows := cf.Array(ingress["results"])
+	equal(t, len(rows), 1)
+	checkInvalid(cf.Obj(rows[0]))
+	calls, _ := p.service.Requests()
+	for _, call := range calls {
+		if strings.HasPrefix(call.Path, "/zones") {
+			t.Fatal("敏感入口域名触发了上游 DNS 请求")
+		}
+	}
+
+	for _, name := range []string{
+		secret, "SECRET.EXAMPLE.COM.", "nested." + secret, "Bearer hidden", "eyJabcdefghijklm.example.com",
+	} {
+		result := p.call("POST", tunnel+"/dns/check", M{"hostnames": []string{name}}, 200)
+		checkInvalid(cf.Obj(cf.Array(result["results"])[0]))
+		rejected := p.call("POST", tunnel+"/dns/cname", M{"hostname": name}, 400)
+		equal(t, code(rejected), "VALIDATION_ERROR")
+		equal(t, cf.Obj(rejected["error"])["message"], "域名无效")
+	}
+	p.call("GET", "/cloudflare/zones?account_id=bad.account", nil, 400)
+	after, _ := p.service.Requests()
+	equal(t, len(after), len(calls))
+
+	mixed := p.call("POST", tunnel+"/dns/check", M{"hostnames": []string{"app.example.com", secret}}, 200)
+	rows = cf.Array(mixed["results"])
+	equal(t, len(rows), 2)
+	equal(t, cf.Obj(rows[0])["status"], "matched")
+	checkInvalid(cf.Obj(rows[1]))
+	after, _ = p.service.Requests()
+	lookups := 0
+	for _, call := range after {
+		if strings.HasSuffix(call.Path, "/dns_records") {
+			equal(t, call.Method, "GET")
+			lookups++
+		}
+	}
+	equal(t, lookups, 1)
 }
 
 func TestInFlightProfileChanges(t *testing.T) {

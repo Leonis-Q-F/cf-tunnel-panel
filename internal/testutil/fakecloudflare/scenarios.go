@@ -142,6 +142,8 @@ func policy(w http.ResponseWriter, r *http.Request, path, token string) {
 		}
 		for i, feature := range []string{"tunnel", "dns"} {
 			switch token {
+			case feature + "-missing-scope":
+				delete(groups[i], "scopes")
 			case feature + "-user-scope":
 				groups[i]["scopes"] = []string{"com.cloudflare.api.user"}
 			case feature + "-empty-scope":
@@ -169,7 +171,7 @@ func policy(w http.ResponseWriter, r *http.Request, path, token string) {
 	switch token {
 	case "account-token", "allow", "many", "no-groups", "catalog-tunnel-meta", "catalog-dns-meta", "catalog-extra":
 	case "tunnel-user-scope", "tunnel-empty-scope", "tunnel-unknown-scope",
-		"dns-user-scope", "dns-empty-scope", "dns-unknown-scope":
+		"dns-user-scope", "dns-empty-scope", "dns-unknown-scope", "tunnel-missing-scope", "dns-missing-scope":
 	case "tunnel-meta":
 		tunnel["permission_groups"] = []M{{"id": "tw", "meta": restriction}}
 	case "dns-meta":

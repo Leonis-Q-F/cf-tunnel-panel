@@ -51,7 +51,7 @@ func (c *Client) Zones(ctx context.Context, account string) ([]M, error) {
 
 func (c *Client) zoneRows(ctx context.Context, account string) ([]M, error) {
 	q := url.Values{}
-	if c.IsSecret(account) {
+	if account != "" && !c.ValidID(account) {
 		return nil, Invalid("账号标识无效")
 	}
 	if account != "" {
@@ -176,15 +176,21 @@ var dnsMessages = map[string]string{
 	"conflict_other_tunnel":    "已指向其他隧道",
 }
 
-func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) {
-	zones, e := c.zoneRows(ctx, k.Account)
-	if e != nil && !Denied(e) {
-		return nil, e
+func (c *Client) dnsHostname(raw string) (display, normalized string) {
+	name := normalize(raw)
+	if c.IsSecret(raw) || c.IsSecret(name) || c.Clean(raw) != raw || c.Clean(name) != name {
+		return "[REDACTED]", ""
 	}
+	return raw, name
+}
+
+func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) {
+	var zones []M
+	var zoneErr error
 	out := []M{}
 	seen := map[string]bool{}
 	for _, raw := range names {
-		name := normalize(raw)
+		display, name := c.dnsHostname(raw)
 		key := name
 		if key == "" {
 			key = raw
@@ -193,15 +199,24 @@ func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) 
 			continue
 		}
 		seen[key] = true
-		id, zone := zoneFor(name, zones)
+		if name != "" && zones == nil && zoneErr == nil {
+			zones, zoneErr = c.zoneRows(ctx, k.Account)
+			if zoneErr != nil && !Denied(zoneErr) {
+				return nil, zoneErr
+			}
+		}
+		var id, zone string
+		if name != "" {
+			id, zone = zoneFor(name, zones)
+		}
 		records := []M{}
 		status := "zone_not_found"
 		switch {
 		case name == "":
 			status = "invalid_hostname"
-		case Denied(e):
+		case Denied(zoneErr):
 			status = "permission_denied"
-		case Valid(id):
+		case c.ValidID(id):
 			var err error
 			status, records, err = c.lookup(ctx, k, id, name)
 			if err != nil {
@@ -211,8 +226,8 @@ func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) 
 		out = append(
 			out,
 			M{
-				"hostname":            c.Clean(raw),
-				"normalized_hostname": c.Clean(name),
+				"hostname":            display,
+				"normalized_hostname": name,
 				"zone_id":             id,
 				"zone_name":           c.Clean(zone),
 				"records":             records,
@@ -226,6 +241,10 @@ func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) 
 }
 
 func (c *Client) CreateDNS(ctx context.Context, k Key, name, zone string) (M, error) {
+	_, normalized := c.dnsHostname(name)
+	if normalized == "" {
+		return nil, Invalid("域名无效")
+	}
 	if e := c.Remote(ctx, k); e != nil {
 		return nil, e
 	}
@@ -248,7 +267,7 @@ func (c *Client) CreateDNS(ctx context.Context, k Key, name, zone string) (M, er
 			ctx,
 			"POST",
 			"/zones/"+Str(v, "zone_id")+"/dns_records",
-			M{"type": "CNAME", "name": normalize(name), "content": target(k), "proxied": true, "ttl": 1},
+			M{"type": "CNAME", "name": normalized, "content": target(k), "proxied": true, "ttl": 1},
 			&rec,
 		)
 		if e != nil {

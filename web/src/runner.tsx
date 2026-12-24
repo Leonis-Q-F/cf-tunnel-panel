@@ -142,7 +142,6 @@ function Logs({ path, onStatus }: { path: string; onStatus: (r: Runner) => void 
       <div className="row">
         <h2>实时日志</h2>
         <Tag tone={state === '已连接' ? 'good' : 'warn'}>{state}</Tag>
-        <Tag>密钥已脱敏</Tag>
       </div>
       <div className="row">
         <Choice
@@ -234,12 +233,12 @@ export function Local({
               )
             }
           />
-          <p>{local ? '由面板管理本机 cloudflared 进程。' : '仅管理模式为默认设置，不启动本机进程。'}</p>
+          <p>{local ? '由本服务托管运行连接器进程。' : '仅管理云端配置，不在本机启动连接器。'}</p>
         </div>
         <Process runner={r} />
         {data.connections_unknown && <Notice error>{data.connections_warning}</Notice>}
         {data.active_connection_count > 0 && (
-          <Notice>远端已有活跃连接器，默认不重复启动。启用高可用多副本后，新连接器也会接收流量。</Notice>
+          <Notice>检测到远端已有在线连接器；如需多副本负载分担，请开启高可用选项。</Notice>
         )}
         <Check
           checked={r.auto_start}
@@ -279,7 +278,7 @@ export function Local({
               : '未配置'}
           </Tag>
         </div>
-        <p>连接器运行凭据以 eyJ 开头，仅用于此隧道。Cloudflare API Token 请在凭据设置中管理。</p>
+        <p>用于连接当前隧道的 cloudflared 运行令牌。</p>
         <form
           className="stack"
           onSubmit={(e) => {
@@ -334,9 +333,7 @@ export function Local({
       )}
       {duplicate && (
         <Modal wide title="确认启动高可用多副本" busy={busy} close={() => set(undefined)}>
-          <Notice>
-            远端已有活跃连接器，默认不重复启动。确认后本机会共同接收此隧道的流量，请先核对源站可达性。
-          </Notice>
+          <Notice>远端已有在线连接器，确认后本机将以多副本模式共同承接流量。</Notice>
           <Remote data={duplicate.data} />
           <Btn danger disabled={busy} onClick={() => void run(() => control(duplicate.action, true))}>
             确认本次重复启动

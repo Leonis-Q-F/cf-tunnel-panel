@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"sync"
 
 	"golang.org/x/net/idna"
 )
@@ -185,10 +186,15 @@ func (c *Client) dnsHostname(raw string) (display, normalized string) {
 }
 
 func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) {
-	var zones []M
-	var zoneErr error
-	out := []M{}
+	type item struct {
+		display, name string
+		zoneID, zone  string
+		status        string
+		records       []M
+	}
+	entries := make([]item, 0, len(names))
 	seen := map[string]bool{}
+	needZones := false
 	for _, raw := range names {
 		display, name := c.dnsHostname(raw)
 		key := name
@@ -199,41 +205,92 @@ func (c *Client) Check(ctx context.Context, k Key, names []string) ([]M, error) 
 			continue
 		}
 		seen[key] = true
-		if name != "" && zones == nil && zoneErr == nil {
-			zones, zoneErr = c.zoneRows(ctx, k.Account)
-			if zoneErr != nil && !Denied(zoneErr) {
-				return nil, zoneErr
-			}
-		}
-		var id, zone string
 		if name != "" {
-			id, zone = zoneFor(name, zones)
+			needZones = true
 		}
-		records := []M{}
-		status := "zone_not_found"
-		switch {
-		case name == "":
-			status = "invalid_hostname"
-		case Denied(zoneErr):
-			status = "permission_denied"
-		case c.ValidID(id):
-			var err error
-			status, records, err = c.lookup(ctx, k, id, name)
-			if err != nil {
-				return nil, err
+		entries = append(entries, item{display: display, name: name, records: []M{}})
+	}
+	var zones []M
+	var zoneErr error
+	if needZones {
+		zones, zoneErr = c.zoneRows(ctx, k.Account)
+		if zoneErr != nil && !Denied(zoneErr) {
+			return nil, zoneErr
+		}
+	}
+	lookupIdx := []int{}
+	for i := range entries {
+		e := &entries[i]
+		if e.name == "" {
+			e.status = "invalid_hostname"
+			continue
+		}
+		if Denied(zoneErr) {
+			e.status = "permission_denied"
+			continue
+		}
+		e.zoneID, e.zone = zoneFor(e.name, zones)
+		if !c.ValidID(e.zoneID) {
+			e.status = "zone_not_found"
+			continue
+		}
+		lookupIdx = append(lookupIdx, i)
+	}
+	if len(lookupIdx) > 0 {
+		lctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobs := make(chan int)
+		var firstErr error
+		var errMu sync.Mutex
+		var wg sync.WaitGroup
+		for range min(len(lookupIdx), 6) {
+			wg.Go(func() {
+				for idx := range jobs {
+					if lctx.Err() != nil {
+						return
+					}
+					status, records, err := c.lookup(lctx, k, entries[idx].zoneID, entries[idx].name)
+					if err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+							cancel()
+						}
+						errMu.Unlock()
+						return
+					}
+					entries[idx].status = status
+					entries[idx].records = records
+				}
+			})
+		}
+	dispatch:
+		for _, idx := range lookupIdx {
+			select {
+			case <-lctx.Done():
+				break dispatch
+			case jobs <- idx:
 			}
 		}
+		close(jobs)
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
+	out := make([]M, 0, len(entries))
+	for _, e := range entries {
 		out = append(
 			out,
 			M{
-				"hostname":            display,
-				"normalized_hostname": name,
-				"zone_id":             id,
-				"zone_name":           c.Clean(zone),
-				"records":             records,
-				"can_create_cname":    status == "missing",
-				"status":              status,
-				"message":             dnsMessages[status],
+				"hostname":            e.display,
+				"normalized_hostname": e.name,
+				"zone_id":             e.zoneID,
+				"zone_name":           c.Clean(e.zone),
+				"records":             e.records,
+				"can_create_cname":    e.status == "missing",
+				"status":              e.status,
+				"message":             dnsMessages[e.status],
 			},
 		)
 	}

@@ -21,6 +21,7 @@ type Config struct {
 	SessionTTL           time.Duration
 	LogRingSize          int
 	ProbeTimeout         time.Duration
+	ReadCacheTTL         time.Duration
 	AllowLoopbackProbe   bool
 }
 
@@ -57,9 +58,13 @@ func Load() (Config, error) {
 	if c.ProbeTimeout, err = time.ParseDuration(env("PANEL_PROBE_TIMEOUT", "5s")); err != nil {
 		return c, err
 	}
+	if c.ReadCacheTTL, err = time.ParseDuration(env("PANEL_READ_CACHE_TTL", "30s")); err != nil {
+		return c, err
+	}
 	c.LogRingSize, err = strconv.Atoi(env("PANEL_LOG_RING_SIZE", "500"))
 	u, e := url.Parse(c.CloudflareAPIBaseURL)
 	if err != nil || c.LogRingSize < 1 || c.LogRingSize > 100000 || c.SessionTTL <= 0 || c.ProbeTimeout <= 0 ||
+		c.ReadCacheTTL < 0 ||
 		e != nil ||
 		u.Host == "" ||
 		u.User != nil ||

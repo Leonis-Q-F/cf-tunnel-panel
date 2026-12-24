@@ -110,7 +110,19 @@ func otherTunnels(ctx context.Context, c *cf.Client, account string) int {
 	return n
 }
 
-func (s *Server) listTunnels(q *request, c *cf.Client, base, name string) (any, error) {
+func (s *Server) listTunnels(q *request, c *cf.Client, p store.Profile, base string) (any, error) {
+	cacheKey := profileScope(p) + "|tunnels|" + q.key.Account
+	if !wantRefresh(q.Request) {
+		if cached, ok := s.cache.getMap(cacheKey); ok {
+			for _, raw := range cf.Array(cached["items"]) {
+				if item := cf.Obj(raw); item != nil {
+					k := cf.Key{Account: q.key.Account, Tunnel: cf.Str(item, "id")}
+					item["runner"] = s.runners.Get(k).Summary()
+				}
+			}
+			return cached, nil
+		}
+	}
 	list, e := c.ListTolerant(q.Context(), base, url.Values{"is_deleted": {"false"}})
 	if e != nil {
 		return nil, e
@@ -150,10 +162,14 @@ func (s *Server) listTunnels(q *request, c *cf.Client, base, name string) (any, 
 			warnings = append(warnings, "此账号存在其他类型的隧道，面板仅展示 cloudflared 隧道。")
 		}
 	}
-	return M{
-		"items": items, "warnings": warnings, "profile_id": c.ProfileID, "profile_name": c.Clean(name),
+	out := M{
+		"items": items, "warnings": warnings, "profile_id": c.ProfileID, "profile_name": c.Clean(p.Name),
 		"account_id": q.key.Account, "list_complete": list.Complete, "other_tunnel_types_count": other,
-	}, nil
+	}
+	if list.Complete && !unknown {
+		s.cache.set(cacheKey, q.key.Account, "", out)
+	}
+	return out, nil
 }
 
 func (s *Server) tunnels(q *request) (any, error) {
@@ -163,7 +179,7 @@ func (s *Server) tunnels(q *request) (any, error) {
 	}
 	base := "/accounts/" + q.key.Account + "/cfd_tunnel"
 	if q.Method != "POST" {
-		return s.listTunnels(q, c, base, p.Name)
+		return s.listTunnels(q, c, p, base)
 	}
 	mode := cf.Str(q.body, "mode")
 	if mode == "" {
@@ -190,12 +206,13 @@ func (s *Server) tunnels(q *request) (any, error) {
 		warnings = append(warnings, "隧道已创建，本机连接器设置和 Tunnel Token 未保存，请检查权限后重新配置。")
 	}
 	m, _ := s.summary(c, q.key, t, lookup(q.Context(), c, q.key))
+	s.cache.invalidateAccount(q.key.Account)
 	q.status = 201
 	return M{"tunnel": m, "tunnel_token_saved": save && e == nil, "warnings": warnings}, nil
 }
 
 func (s *Server) tunnel(q *request) (any, error) {
-	c, _, e := s.resolve(q, q.Method == "DELETE")
+	c, p, e := s.resolve(q, q.Method == "DELETE")
 	if e != nil {
 		return nil, e
 	}
@@ -203,30 +220,60 @@ func (s *Server) tunnel(q *request) (any, error) {
 	k := q.key
 	if q.Method == "DELETE" {
 		defer s.lock(k)()
+		defer s.cache.invalidateTunnel(k.Account, k.Tunnel)
 		return s.runners.Get(k).Delete(ctx, c, q.URL.Query().Get("cleanup_connections") == "true")
 	}
-	t, e := c.Get(ctx, k.Path())
-	if e != nil {
-		return nil, e
-	}
-	if cf.Str(t, "id") != k.Tunnel {
-		return nil, cf.Upstream("隧道 ID 不匹配")
-	}
-	m, _ := s.summary(c, k, t, lookup(ctx, c, k))
 	var n int
 	if e = s.db.QueryRow("SELECT count(*) FROM config_backups WHERE account_id=? AND tunnel_id=?", k.Account, k.Tunnel).
 		Scan(&n); e != nil {
 		return nil, e
 	}
-	state, e := s.configState(q, c)
-	if e != nil {
+	cacheKey := profileScope(p) + "|tunnel|" + k.Account + "|" + k.Tunnel
+	if !wantRefresh(q.Request) {
+		if cached, ok := s.cache.getMap(cacheKey); ok {
+			runnerSummary := s.runners.Get(k).Summary()
+			if tm := cf.Obj(cached["tunnel"]); tm != nil {
+				tm["runner"] = runnerSummary
+			}
+			cached["runner"] = runnerSummary
+			cached["backup_count"] = n
+			return cached, nil
+		}
+	}
+	var (
+		t    M
+		tErr error
+		conn connections
+		wg   sync.WaitGroup
+	)
+	wg.Go(func() { t, tErr = c.Get(ctx, k.Path()) })
+	wg.Go(func() { conn = lookup(ctx, c, k) })
+	wg.Wait()
+	if tErr != nil {
+		return nil, tErr
+	}
+	if cf.Str(t, "id") != k.Tunnel {
+		return nil, cf.Upstream("隧道 ID 不匹配")
+	}
+	m, warn := s.summary(c, k, t, conn)
+	live, cfgErr := c.ConfigFromTunnel(ctx, k, t)
+	var state any
+	if cfgErr == nil {
+		state, cfgErr = s.state(k, live, c)
+	}
+	if cfgErr != nil {
 		state = cf.Config{Source: "unknown"}.View(k, "", c)
 	}
-	return M{"tunnel": m, "config_state": state, "runner": m["runner"], "backup_count": n}, nil
+	out := M{"tunnel": m, "config_state": state, "runner": m["runner"], "backup_count": n}
+	if warn == "" && cfgErr == nil {
+		s.cache.set(cacheKey, k.Account, k.Tunnel, out)
+		s.cache.set(profileScope(p)+"|config|"+k.Account+"|"+k.Tunnel, k.Account, k.Tunnel, state)
+	}
+	return out, nil
 }
 
 func (s *Server) dns(q *request) (any, error) {
-	c, _, e := s.resolve(q, path.Base(q.URL.Path) == "cname")
+	c, p, e := s.resolve(q, path.Base(q.URL.Path) == "cname")
 	if e != nil {
 		return nil, e
 	}
@@ -235,10 +282,25 @@ func (s *Server) dns(q *request) (any, error) {
 		result, e := c.CreateDNS(q.Context(), q.key, cf.Str(q.body, "hostname"), cf.Str(q.body, "zone_id"))
 		if result["created"] == true {
 			q.status = 201
+			s.cache.invalidateTunnel(q.key.Account, q.key.Tunnel)
 		}
 		return result, e
 	}
 	names := []string{}
+	cacheScope := "all"
+	if q.body["hostnames"] != nil {
+		for _, v := range cf.Array(q.body["hostnames"]) {
+			n, _ := v.(string)
+			names = append(names, n)
+		}
+		cacheScope = string(cf.JSON(names))
+	}
+	cacheKey := profileScope(p) + "|dns|" + q.key.Account + "|" + q.key.Tunnel + "|" + cacheScope
+	if !wantRefresh(q.Request) {
+		if cached, ok := s.cache.getRaw(cacheKey); ok {
+			return cached, nil
+		}
+	}
 	if q.body["hostnames"] == nil {
 		cfg, e := c.Config(q.Context(), q.key)
 		if e != nil {
@@ -250,14 +312,14 @@ func (s *Server) dns(q *request) (any, error) {
 				names = append(names, n)
 			}
 		}
-	} else {
-		for _, v := range cf.Array(q.body["hostnames"]) {
-			n, _ := v.(string)
-			names = append(names, n)
-		}
 	}
 	results, e := c.Check(q.Context(), q.key, names)
-	return M{"target_cname": strings.ToLower(q.key.Tunnel) + ".cfargotunnel.com", "results": results}, e
+	if e != nil {
+		return nil, e
+	}
+	out := M{"target_cname": strings.ToLower(q.key.Tunnel) + ".cfargotunnel.com", "results": results}
+	s.cache.set(cacheKey, q.key.Account, q.key.Tunnel, out)
+	return out, nil
 }
 
 func (s *Server) probe(q *request) (any, error) {
@@ -318,6 +380,9 @@ func (s *Server) run(q *request) (any, error) {
 			}
 		}
 		v, e := r.Configure(q.Context(), c, q.body)
+		if e == nil {
+			s.cache.invalidateTunnel(q.key.Account, q.key.Tunnel)
+		}
 		return M{"runner": v}, e
 	}
 	var profile *store.Profile
@@ -329,6 +394,9 @@ func (s *Server) run(q *request) (any, error) {
 		profile = &p
 	}
 	v, e := r.Action(q.Context(), action, q.body["force_duplicate"] == true, profile)
+	if e == nil {
+		s.cache.invalidateTunnel(q.key.Account, q.key.Tunnel)
+	}
 	return M{"runner": v}, e
 }
 

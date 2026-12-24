@@ -148,11 +148,15 @@ func (c Config) Writable() bool {
 }
 
 func (c *Client) Config(ctx context.Context, k Key) (Config, error) {
-	var out Config
 	t, e := c.Get(ctx, k.Path())
 	if e != nil {
-		return out, e
+		return Config{}, e
 	}
+	return c.ConfigFromTunnel(ctx, k, t)
+}
+
+func (c *Client) ConfigFromTunnel(ctx context.Context, k Key, t M) (Config, error) {
+	var out Config
 	if t["config_src"] != "cloudflare" {
 		out.Source = "unknown"
 		if t["config_src"] == "local" {
@@ -161,7 +165,7 @@ func (c *Client) Config(ctx context.Context, k Key) (Config, error) {
 		return out, nil
 	}
 	var wire map[string]json.RawMessage
-	if e = c.Do(ctx, "GET", k.Path()+"/configurations", nil, &wire); e != nil {
+	if e := c.Do(ctx, "GET", k.Path()+"/configurations", nil, &wire); e != nil {
 		return out, e
 	}
 	if wire == nil {

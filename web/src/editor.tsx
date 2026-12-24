@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
-import { useProfileApi, refresh, useAction } from './api'
-import { Btn, Choice, Json, Notice, Tag, TextField, rawValue, value } from './shared'
+import { ApiError, client, markFresh, refresh, useAction, useProfileApi } from './api'
+import { Btn, Choice, Notice, Switch, TextField, rawValue, value } from './shared'
 import { ConflictView, DiffView, Fields, conflictOf, handleWriteError } from './changes'
+import { DNSConflictBody, matchZone } from './dns'
 import { OriginFields, originPatch } from './origin'
-import type { Config, Conflict, Operation, Preview, Rule, Zone } from './types'
+import type { Config, Conflict, Detail, DNSResult, Operation, Preview, Rule, Zone } from './types'
 
 export type Target = 'add' | 'fallback' | Rule | { direct: Operation }
 type Props = {
   config: Config
   target: Target
   url: string
+  profileKey: string
   zones: Zone[]
   failed: boolean
   close: () => void
@@ -82,7 +84,7 @@ function RuleChanges({ operation, preview }: { operation: Operation; preview: Pr
   const after = preview.proposed_config_redacted?.ingress ?? []
   switch (operation.kind) {
     case 'reorder_rules':
-      return <p>仅调整匹配顺序。列表中的编号对应原配置中的位置。</p>
+      return <p>仅调整规则匹配优先级顺序。</p>
     case 'initialize_empty':
       return <Fields before={null} after={after.at(-1)} />
     case 'update_catch_all':
@@ -97,7 +99,7 @@ function RuleChanges({ operation, preview }: { operation: Operation; preview: Pr
       )
   }
 }
-export function Editor({ config, target, url, zones, failed, close, reload }: Props) {
+export function Editor({ config, target, url, profileKey, zones, failed, close, reload }: Props) {
   const api = useProfileApi()
   const direct = typeof target === 'object' && 'direct' in target ? target.direct : undefined
   const rule = typeof target === 'object' && 'index' in target ? target : undefined
@@ -106,12 +108,20 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
   const [validation, setValidation] = useState('')
   const [zone, setZone] = useState('')
   const [host, setHost] = useState(rule?.hostname ?? '')
+  const [autoDNS, setAutoDNS] = useState(true)
   const service = original?.service ?? ''
   const scheme = service ? (Object.keys(protocols).find((p) => service.startsWith(p)) ?? '') : 'http://'
-  const [review, setReview] = useState<{ operation: Operation; preview: Preview }>()
+  const [review, setReview] = useState<{ operation: Operation; preview: Preview; hostname: string }>()
   const [conflict, block] = useState<Conflict>()
+  const [dnsConflict, setDnsConflict] = useState<DNSResult>()
   const { run, busy } = useAction()
   const panel = useRef<HTMLDivElement>(null)
+
+  const resolvedHost = (
+    zone ? [host.trim() === '@' ? '' : host.trim(), zone].filter(Boolean).join('.') : host
+  ).trim()
+  const matchedZone = matchZone(resolvedHost, zones)
+
   const body = (operation: Operation, summary: string) => ({
     base_snapshot_id: config.base_snapshot_id,
     base_version: config.version,
@@ -119,7 +129,7 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
     operation,
     summary,
   })
-  async function preview(operation: Operation) {
+  async function preview(operation: Operation, hostname = '') {
     try {
       const data = await api<Preview>(url + '/config/preview', 'POST', body(operation, ''))
       if (data.conflict) {
@@ -130,7 +140,7 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
         toast.info('配置没有变化')
         return
       }
-      setReview({ operation, preview: data })
+      setReview({ operation, preview: data, hostname })
     } catch (err) {
       block(conflictOf(err))
     }
@@ -141,7 +151,7 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
   }, [])
   useEffect(() => {
     panel.current?.scrollTo(0, 0)
-  }, [review, conflict])
+  }, [review, conflict, dnsConflict])
   function edit(f: FormData): Operation {
     const nextService = value(f, 'scheme') + rawValue(f, 'address')
     const patch = {
@@ -149,14 +159,11 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
       ...originPatch(f, original?.origin_request),
     }
     if (fallback) return { kind: 'update_catch_all', catch_all: patch }
-    const hostname = zone
-      ? [host.trim() === '@' ? '' : host.trim(), zone].filter(Boolean).join('.')
-      : host
     const insert_at = Number(value(f, 'position'))
     const path = rawValue(f, 'path')
     const data = {
       ...patch,
-      ...(hostname === rule?.hostname ? {} : { hostname: hostname.trim() }),
+      ...(resolvedHost === rule?.hostname ? {} : { hostname: resolvedHost }),
       ...(path === (rule?.path ?? '') ? {} : { path }),
     }
     return rule
@@ -169,13 +176,18 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
       : { kind: 'add_rule', rule: data, insert_at }
   }
   function title() {
-    if (conflict) return '并发冲突拦截'
-    if (review || direct) return '核对变更'
+    if (dnsConflict) return 'DNS 记录冲突'
+    if (conflict) return '配置版本冲突'
+    if (review || direct) return '确认变更'
     if (fallback) return '编辑兜底规则'
-    return rule ? '编辑规则' : '新增规则'
+    return rule ? '编辑转发规则' : '新增转发规则'
   }
   const op = review?.operation
-  const dns = op && (('rule' in op && op.rule.hostname !== undefined) || op.kind === 'delete_rule')
+  const shouldConfigureDNS =
+    !fallback &&
+    autoDNS &&
+    !!review?.hostname &&
+    (op?.kind === 'add_rule' || op?.kind === 'update_rule')
   return (
     <Dialog
       open
@@ -192,12 +204,12 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
         <header>
           <DialogTitle>{title()}</DialogTitle>
           <DialogDescription>
-            远程托管配置 · {config.version === null ? '未初始化' : 'v' + config.version}
+            {config.version === null ? '配置待初始化' : '当前版本 v' + config.version}
           </DialogDescription>
         </header>
         {!direct && (
           <form
-            hidden={!!review || !!conflict}
+            hidden={!!review || !!conflict || !!dnsConflict}
             onSubmit={(e) => {
               e.preventDefault()
               const f = new FormData(e.currentTarget)
@@ -216,7 +228,7 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                       r.path === path,
                   )
                 )
-                  return setValidation('已有相同域名和路径的规则。')
+                  return setValidation('已存在相同域名和路径的规则。')
               }
               const changed =
                 'rule' in op
@@ -233,7 +245,8 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                 if (value(f, 'scheme') === 'http_status:' && !/^[1-5][0-9]{2}$/.test(address))
                   return setValidation('请填写有效的 HTTP 状态码。')
               }
-              void run(() => preview(op))
+              const targetHost = 'rule' in op ? (op.rule.hostname ?? rule?.hostname ?? '') : ''
+              void run(() => preview(op, targetHost))
             }}
             onInvalid={(e) => {
               const more = (e.target as HTMLElement).closest('details')
@@ -242,11 +255,9 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
           >
             <div className="inside stack">
               {original && JSON.stringify(original).includes('[REDACTED]') && (
-                <Notice>部分字段已脱敏，保持未修改将保留远端原始值。替换时请填写完整内容。</Notice>
+                <Notice>部分敏感字段已隐藏，保持未修改将沿用原有配置。</Notice>
               )}
-              {failed && (
-                <Notice>本机源站探测异常，请检查地址和端口。隧道在线状态与源站探测结果相互独立。</Notice>
-              )}
+              {failed && <Notice>最近一次源站检测异常，请确认目标地址与端口可达。</Notice>}
               {!fallback && (
                 <>
                   {zones.length > 0 && (
@@ -279,11 +290,27 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                     maxLength={253}
                     onChange={(e) => setHost(e.target.value)}
                   />
+                  <Switch
+                    checked={autoDNS}
+                    onChange={setAutoDNS}
+                    label="自动配置 DNS"
+                    description={
+                      !autoDNS
+                        ? '仅更新转发规则，不修改 Cloudflare DNS 记录。'
+                        : !resolvedHost
+                          ? '保存规则时自动为该域名创建代理 CNAME。'
+                          : matchedZone
+                            ? `保存后自动在 ${matchedZone.name} 下创建代理 CNAME。`
+                            : zones.length > 0
+                              ? '当前域名不在已授权域名区中，保存时仅尝试核对。'
+                              : '保存规则时自动核对并创建代理 CNAME。'
+                    }
+                  />
                   <TextField
                     label="路径（可选）"
                     name="path"
                     defaultValue={rule?.path}
-                    placeholder="留空匹配该域名的全部路径"
+                    placeholder="留空匹配全部路径"
                   />
                 </>
               )}
@@ -300,7 +327,7 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                     />
                   </div>
                 </div>
-                <p>输入连接器可访问的主机和端口。返回固定状态码可选择 HTTP 状态码并填写 404。</p>
+                <p>填写内网服务地址与端口，或选择「HTTP 状态码」返回固定响应。</p>
               </div>
               <details>
                 <summary>高级设置</summary>
@@ -324,21 +351,6 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                   <OriginFields origin={original?.origin_request} probe={false} />
                 </div>
               </details>
-              {original && (
-                <details>
-                  <summary>
-                    保留的未知字段 <Tag>只读</Tag>
-                  </summary>
-                  <Json
-                    value={{
-                      unknown_fields: original.unknown_fields,
-                      originRequest: original.origin_request?.unknown_fields,
-                      raw_duration_warnings: original.origin_request?.raw_duration_warnings,
-                      top_level: config.top_level_unknown_fields,
-                    }}
-                  />
-                </details>
-              )}
               <Notice>{original?.origin_request?.raw_duration_warnings?.join(' ')}</Notice>
               <Notice error>{validation}</Notice>
             </div>
@@ -357,12 +369,22 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                 取消
               </Btn>
               <Btn primary type="submit" disabled={busy}>
-                预览变更
+                下一步
               </Btn>
             </footer>
           </form>
         )}
-        {conflict ? (
+        {dnsConflict ? (
+          <div className="inside stack">
+            <Notice>转发规则已保存到 Cloudflare，但该域名的 DNS 自动配置遇到冲突。</Notice>
+            <DNSConflictBody result={dnsConflict} />
+            <div className="row justify-end mt-2">
+              <Btn primary onClick={close}>
+                我知道了
+              </Btn>
+            </div>
+          </div>
+        ) : conflict ? (
           <div className="inside">
             <ConflictView
               data={conflict}
@@ -379,15 +401,64 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
               const f = new FormData(e.currentTarget)
               void run(async () => {
                 try {
-                  const result = await api<{ warnings: string[] }>(
+                  const result = await api<{ new_config_state?: Config; warnings: string[] }>(
                     url + '/config',
                     'PUT',
                     body(review.operation, value(f, 'summary')),
                   )
-                  toast.success('配置已更新，原配置已备份')
+                  if (result.new_config_state) {
+                    client.setQueryData<Detail>([url, profileKey], (old) =>
+                      old
+                        ? {
+                            ...old,
+                            config_state: result.new_config_state!,
+                            backup_count: old.backup_count + 1,
+                          }
+                        : old,
+                    )
+                  }
                   result.warnings?.forEach((w) => toast.warning(w))
+
+                  if (shouldConfigureDNS) {
+                    try {
+                      const dnsRes = await api<{ created: boolean }>(url + '/dns/cname', 'POST', {
+                        hostname: review.hostname,
+                      })
+                      toast.success(
+                        dnsRes.created ? '规则已生效，DNS 代理 CNAME 已自动配置' : '规则已生效，DNS 解析已就绪',
+                      )
+                    } catch (dnsErr) {
+                      markFresh(url + '/dns/check')
+                      void client.invalidateQueries({ queryKey: [url + '/dns/check'] })
+                      void client.invalidateQueries({ queryKey: [url + '/backups'] })
+                      if (dnsErr instanceof ApiError && dnsErr.code === 'DNS_CONFLICT') {
+                        setDnsConflict({
+                          hostname: review.hostname,
+                          normalized_hostname: review.hostname.toLowerCase(),
+                          zone_id: '',
+                          zone_name: '',
+                          status: 'conflict_existing_record',
+                          can_create_cname: false,
+                          message: dnsErr.message,
+                          records: [],
+                          ...(dnsErr.details as Partial<DNSResult>),
+                        })
+                        return
+                      }
+                      toast.warning(
+                        '规则已保存，但未能自动配置 DNS：' +
+                          (dnsErr instanceof Error ? dnsErr.message : '请手动检查'),
+                      )
+                    }
+                  } else {
+                    toast.success('配置已保存，原配置已备份')
+                  }
+
+                  markFresh(url + '/dns/check')
                   close()
-                  void refresh()
+                  void client.invalidateQueries({ queryKey: [url + '/dns/check'] })
+                  void client.invalidateQueries({ queryKey: [url + '/backups'] })
+                  if (!result.new_config_state) void refresh()
                 } catch (err) {
                   handleWriteError(err, block)
                 }
@@ -407,11 +478,9 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                 {review.preview.proposed_config_redacted?.ingress && <RuleChanges {...review} />}
               </DiffView>
               <div className="note">
-                保留其余规则及其相对顺序、未修改的高级字段和未知字段。
-                {op?.kind !== 'update_catch_all' &&
-                  op?.kind !== 'initialize_empty' &&
-                  '兜底规则保持不变。'}
-                写入前自动备份。{dns && '域名变更后，请前往 DNS 解析检查记录。'}
+                {shouldConfigureDNS
+                  ? `保存前自动备份当前配置；生效后将为 ${review.hostname} 自动核对并创建代理 CNAME。`
+                  : '保存前自动备份当前配置，其余规则保持不变。'}
               </div>
               <TextField label="变更摘要" name="summary" defaultValue={review.preview.diff.summary} />
             </div>
@@ -420,7 +489,7 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
                 {direct ? '取消' : '返回编辑'}
               </Btn>
               <Btn primary danger={op?.kind === 'delete_rule'} disabled={busy} type="submit">
-                应用到 Cloudflare
+                确认并保存
               </Btn>
             </footer>
           </form>
@@ -428,9 +497,9 @@ export function Editor({ config, target, url, zones, failed, close, reload }: Pr
           direct && (
             <div className="inside">
               {busy ? (
-                '正在预览变更…'
+                '正在加载变更预览…'
               ) : (
-                <Btn onClick={() => void run(() => preview(direct))}>重新预览</Btn>
+                <Btn onClick={() => void run(() => preview(direct))}>重试</Btn>
               )}
             </div>
           )

@@ -13,7 +13,7 @@ export function AuthForm({ status }: { status: Auth }) {
       <Panel className="stack">
         <Brand />
         <h1>{setup ? '初始化管理面板' : '登录管理面板'}</h1>
-        <p>{setup ? '首次使用，请创建管理员账号。' : '使用本机面板的管理员账号登录。'}</p>
+        <p>{setup ? '首次使用，请创建管理员账号。' : '登录以管理 Cloudflare Tunnel。'}</p>
         <form
           onSubmit={(e) => {
             e.preventDefault()
@@ -66,8 +66,7 @@ export function AuthForm({ status }: { status: Auth }) {
                   autoComplete="off"
                 />
                 <p>
-                  请用 <code>docker exec 容器名 cat /data/setup.token</code>{' '}
-                  或从宿主机挂载的数据目录读取一次性令牌。
+                  从容器 <code>/data/setup.token</code> 获取一次性初始化令牌。
                 </p>
               </>
             )}

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"cf-tunnel-panel/internal/config"
 	"cf-tunnel-panel/internal/crypto"
@@ -30,6 +31,8 @@ type (
 		db                          *store.DB
 		red                         *crypto.Redactor
 		runners                     *runner.Manager
+		transport                   *http.Transport
+		cache                       *readCache
 		setupMu, profilesMu, rateMu sync.Mutex
 		limits                      map[string]attempt
 		locks                       sync.Map
@@ -51,7 +54,20 @@ func NewServer(c config.Config, staticFS fs.FS) (*Server, error) {
 	if e != nil {
 		return nil, e
 	}
-	s := &Server{mux: http.NewServeMux(), cfg: c, db: d, red: &crypto.Redactor{}, limits: map[string]attempt{}}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.ForceAttemptHTTP2 = true
+	s := &Server{
+		mux:       http.NewServeMux(),
+		cfg:       c,
+		db:        d,
+		red:       &crypto.Redactor{},
+		transport: transport,
+		cache:     newReadCache(c.ReadCacheTTL),
+		limits:    map[string]attempt{},
+	}
 	if e = s.init(); e != nil {
 		_ = d.Close()
 		return nil, e
@@ -75,7 +91,15 @@ func (s *Server) init() error {
 	s.runners, e = runner.New(s.db, s.cfg, s.red)
 	return e
 }
-func (s *Server) Close() error { s.runners.Close(); return s.db.Close() }
+
+func (s *Server) Close() error {
+	s.runners.Close()
+	if s.transport != nil {
+		s.transport.CloseIdleConnections()
+	}
+	return s.db.Close()
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")

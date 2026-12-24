@@ -270,14 +270,11 @@ export default function Settings({ profiles }: { profiles: UseQueryResult<Items<
           {info && (
             <dl>
               {Object.entries({
-                面板版本: info.version,
-                操作系统: info.os + '/' + info.arch,
-                'Go 版本': info.go_version,
+                版本: info.version,
+                运行平台: info.os + '/' + info.arch,
                 cloudflared:
-                  info.cloudflared_version || (info.cloudflared_available ? '可用，版本未知' : '不可用'),
-                数据目录: info.data_dir,
-                已配置连接器: info.total_configured_runners,
-                'API 地址': info.cloudflare_api_base_url,
+                  info.cloudflared_version || (info.cloudflared_available ? '已就绪' : '不可用'),
+                托管连接器: info.total_configured_runners,
               }).map(([k, v]) => (
                 <div key={k}>
                   <dt>{k}</dt>
@@ -307,7 +304,7 @@ export default function Settings({ profiles }: { profiles: UseQueryResult<Items<
             />
           ) : dialog.kind === '删除' ? (
             <>
-              <Notice error>删除后面板将失去此凭据的管理权限。</Notice>
+              <Notice error>删除后将无法使用该凭据管理对应的 Cloudflare 资源。</Notice>
               <Btn
                 danger
                 disabled={busy}

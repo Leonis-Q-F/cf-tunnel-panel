@@ -56,10 +56,15 @@ type Client struct {
 }
 
 func New(base, token string, r *crypto.Redactor) *Client {
+	return NewWithTransport(base, token, r, nil)
+}
+
+func NewWithTransport(base, token string, r *crypto.Redactor, transport http.RoundTripper) *Client {
 	return &Client{
 		base: strings.TrimRight(base, "/"), token: token,
 		http: &http.Client{
 			Timeout:       15 * time.Second,
+			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		red: r,

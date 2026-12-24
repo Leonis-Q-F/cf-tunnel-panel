@@ -105,8 +105,7 @@ export function ConflictView({ data, reload }: { data: Conflict; reload: () => P
   return (
     <div className="stack">
       <Notice error>
-        并发冲突拦截 · 配置已从 v{data.base_version} 变更为 v{data.remote_version}
-        。本次写入已中止，请重新加载后再编辑。
+        远端配置已更新（v{data.base_version} → v{data.remote_version}），请重新加载后再提交。
       </Notice>
       <details open className="conflict">
         <summary>远端最新变更</summary>
@@ -145,7 +144,7 @@ export function Backups({
   return (
     <Panel>
       <h2>备份与回滚</h2>
-      <p>写入配置或回滚前自动保存当前远端配置。</p>
+      <p>每次保存或回滚前自动创建配置快照。</p>
       <Failure error={q.error} retry={q.refetch} />
       {q.isLoading ? (
         <Loading />
@@ -227,7 +226,7 @@ export function Backups({
                     })
                   }}
                 >
-                  <Notice>回滚会将当前远端配置整体替换为此备份。</Notice>
+                  <Notice>将使用此快照覆盖当前线上配置。</Notice>
                   <TextField label="回滚原因" name="reason" />
                   <Btn type="submit" danger disabled={busy || !preview.diff.has_changes}>
                     安全回滚

@@ -130,10 +130,22 @@ func policy(w http.ResponseWriter, r *http.Request, path, token string) {
 		accountScope := []string{"com.cloudflare.api.account"}
 		zoneScope := []string{"com.cloudflare.api.account.zone"}
 		groups := []M{
-			{"id": "tw", "name": "Cloudflare One Connector: cloudflared Write", "scopes": accountScope},
-			{"id": "dw", "name": "DNS Write", "scopes": zoneScope},
-			{"id": "tr", "name": "Cloudflare Tunnel Read", "scopes": accountScope},
-			{"id": "dr", "name": "DNS Read", "scopes": zoneScope},
+			{
+				"id": "tw", "name": "Cloudflare One Connector: cloudflared Write",
+				"category": "cloudflare_one_and_zero_trust", "is_selectable": true, "scopes": accountScope,
+			},
+			{
+				"id": "dw", "name": "DNS Write",
+				"category": "zone_settings", "is_selectable": true, "scopes": zoneScope,
+			},
+			{
+				"id": "tr", "name": "Cloudflare Tunnel Read",
+				"category": "cloudflare_one_and_zero_trust", "is_selectable": true, "scopes": accountScope,
+			},
+			{
+				"id": "dr", "name": "DNS Read",
+				"category": "zone_settings", "is_selectable": true, "scopes": zoneScope,
+			},
 			{"id": "user", "name": "API Tokens Read", "scopes": []string{"com.cloudflare.api.user"}},
 			{"id": "settings", "name": "Account Settings Read", "scopes": accountScope},
 			{"id": "account-token", "name": "Account API Tokens Read", "scopes": accountScope},
@@ -187,9 +199,16 @@ func policy(w http.ResponseWriter, r *http.Request, path, token string) {
 	case "malformed-condition":
 		detail["condition"] = false
 	case "real-write", "real-read":
-		detail["condition"] = nil
+		detail["condition"] = M{"request_ip": M{"in": []any{}, "not_in": []any{}}}
 		tunnel["condition"] = nil
 		dns["condition"] = M{}
+		tunnel["permission_groups"] = []M{{
+			"id": "tw", "category": "cloudflare_one_and_zero_trust",
+			"meta": M{"label": "cloudflare_tunnel_write", "scopes": "com.cloudflare.api.account", "editable": "true"},
+		}}
+		dns["permission_groups"] = []M{{
+			"id": "dw", "meta": M{"label": "dns_write", "scopes": "com.cloudflare.api.account.zone", "editable": true},
+		}}
 		if token == "real-read" {
 			tunnel["permission_groups"] = []M{{"id": "tr"}}
 			dns["permission_groups"] = []M{{"id": "dr"}}
@@ -239,6 +258,14 @@ func policy(w http.ResponseWriter, r *http.Request, path, token string) {
 		dns["resources"] = M{account + "zone.z1": "*"}
 	case "nested":
 		dns["resources"] = M{account + "*": M{account + "zone.*": "*"}}
+	case "nested-account":
+		dns["resources"] = M{account + mainID: M{account + "zone.*": "*"}}
+	case "nested-other-account":
+		dns["resources"] = M{account + secondID: M{account + "zone.*": "*"}}
+	case "nested-unrelated-account":
+		dns["resources"] = M{account + strings.Repeat("3", 32): M{account + "zone.*": "*"}}
+	case "nested-invalid":
+		dns["resources"] = M{account + "*": M{account + "zone.*": M{"deep": "*"}}}
 	case "unknown-group":
 		dns["permission_groups"] = []M{{"id": "unknown", "name": "DNS Write"}}
 	case "mismatch":

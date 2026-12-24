@@ -150,6 +150,10 @@ func TestPermissions(t *testing.T) {
 		{"deny", "readable", "readable", "read_only", pending},
 		{"cross", "readable", "readable", "partial", "read_write"},
 		{"zone-specific", "readable", "readable", "read_write", "partial"},
+		{"nested", "readable", "readable", "read_write", "read_write"},
+		{"nested-account", "readable", "readable", "read_write", "partial"},
+		{"nested-other-account", "readable", "readable", "read_write", "partial"},
+		{"nested-unrelated-account", "readable", "readable", "read_write", "read_only"},
 		{"account-only", "readable", "readable", "read_write", "read_only"},
 		{"partial", "readable", "readable", "partial", "partial"},
 		{"many", "readable", "readable", "partial", "partial"},
@@ -181,6 +185,12 @@ func TestPermissions(t *testing.T) {
 				)
 			}
 			tunnels, dns := cf.Obj(permissions[2]), cf.Obj(permissions[3])
+			if test.key == "nested-account" {
+				equal(t, dns["detail"], "已确认 2/3 项可写。")
+			}
+			if test.key == "nested-other-account" {
+				equal(t, dns["detail"], "已确认 1/3 项可写。")
+			}
 			if test.key == "partial" {
 				equal(t, tunnels["scope"], "1/2 个账号可读")
 				equal(t, tunnels["write"], "unconfirmed")
@@ -196,7 +206,7 @@ func TestPermissions(t *testing.T) {
 		})
 	}
 	for _, key := range []string{
-		"forbidden-detail", "no-groups", "wrong-name", "bad-effect", "condition", "conditional", "nested", "mismatch",
+		"forbidden-detail", "no-groups", "wrong-name", "bad-effect", "condition", "conditional", "nested-invalid", "mismatch",
 		"unknown-group", "inactive", "disabled", "bad-id", "tunnel-meta", "dns-meta", "extra-constraint",
 		"catalog-tunnel-meta", "catalog-dns-meta", "catalog-extra", "empty-groups", "malformed-groups",
 		"unknown-resource", "malformed-condition",
@@ -208,6 +218,9 @@ func TestPermissions(t *testing.T) {
 		equal(t, v["warnings"], []string{})
 		for _, m := range cf.Array(v["permissions"])[2:] {
 			equal(t, cf.Obj(m)["status"], pending)
+			if key == "forbidden-detail" {
+				equal(t, strings.Contains(cf.Str(cf.Obj(m), "detail"), "API Tokens: Read"), true)
+			}
 		}
 		if key == "forbidden-detail" {
 			equal(t, v["policy_inspected"], false)
@@ -522,4 +535,54 @@ func checkInFlightRedaction(t *testing.T, method string) {
 	if strings.Contains(string(body), secret) || !strings.Contains(string(body), "prefix-[REDACTED]") {
 		t.Fatal("在途响应未使用原凭据脱敏")
 	}
+}
+
+func TestReadCache(t *testing.T) {
+	p := newPanel(t, true)
+	p.c.ReadCacheTTL = 30 * time.Second
+	p.restart()
+	p.call("POST", "/auth/login", M{"username": p.c.AdminUser, "password": p.c.AdminPassword}, 200)
+
+	p.call("GET", "/cloudflare/accounts", nil, 200)
+	p.call("GET", "/cloudflare/zones?account_id="+account, nil, 200)
+	p.call("GET", tunnels, nil, 200)
+	detail := p.call("GET", tunnel, nil, 200)
+	p.call("GET", tunnel+"/config", nil, 200)
+	p.call("POST", tunnel+"/dns/check", M{"hostnames": []string{"app.example.com"}}, 200)
+
+	before, _ := p.service.Requests()
+	p.call("GET", "/cloudflare/accounts", nil, 200)
+	p.call("GET", "/cloudflare/zones?account_id="+account, nil, 200)
+	p.call("GET", tunnels, nil, 200)
+	p.call("GET", tunnel, nil, 200)
+	p.call("GET", tunnel+"/config", nil, 200)
+	p.call("POST", tunnel+"/dns/check", M{"hostnames": []string{"app.example.com"}}, 200)
+	after, _ := p.service.Requests()
+	equal(t, len(after), len(before))
+
+	p.call("GET", tunnel+"?refresh=1", nil, 200)
+	afterRefresh, _ := p.service.Requests()
+	if len(afterRefresh) <= len(after) {
+		t.Fatal("强制刷新未穿透读缓存")
+	}
+
+	state := cf.Obj(detail["config_state"])
+	p.call(
+		"PUT",
+		tunnel+"/config",
+		M{
+			"base_snapshot_id": state["base_snapshot_id"],
+			"base_version":     state["version"],
+			"base_config_hash": state["config_hash"],
+			"operation": M{
+				"kind":      "add_rule",
+				"insert_at": 0,
+				"rule":      M{"hostname": "cached.example.com", "service": "http://127.0.0.1:9001"},
+			},
+			"summary": "cache invalidation",
+		},
+		200,
+	)
+	updated := cf.Obj(p.call("GET", tunnel, nil, 200)["config_state"])
+	equal(t, len(cf.Array(updated["rules"])), 3)
 }

@@ -3,7 +3,18 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Activity, Box, ChevronRight, KeyRound, Plus, RefreshCw, Server, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, ApiError, encode, refresh, retryProfiles, useProfileApi, useAction, useGet } from './api'
+import {
+  api,
+  ApiError,
+  encode,
+  markFresh,
+  prefetchGet,
+  refresh,
+  retryProfiles,
+  useProfileApi,
+  useAction,
+  useGet,
+} from './api'
 import {
   Blank,
   Btn,
@@ -29,7 +40,7 @@ import {
   tones,
   value,
 } from './shared'
-import type { Account, Audit, Info, Items, Profile, Tunnel, TunnelList } from './types'
+import type { Account, Audit, Detail, Info, Items, Profile, Tunnel, TunnelList } from './types'
 
 export function CreateTunnel({
   base,
@@ -48,7 +59,7 @@ export function CreateTunnel({
       title="新建隧道"
       close={close}
       busy={busy}
-      description="新隧道由 Cloudflare 远程托管。仅管理模式不会启动本机进程。"
+      description="创建由 Cloudflare 托管的隧道，可按需在本机运行连接器。"
     >
       <form
         className="stack"
@@ -88,7 +99,7 @@ export function CreateTunnel({
         />
         {local && (
           <>
-            <p>将加密保存此隧道的 Tunnel Token。</p>
+            <p>创建时自动保存该隧道的连接令牌。</p>
             <Check name="auto">容器启动时自动运行</Check>
           </>
         )}
@@ -108,7 +119,7 @@ function DeleteTunnel({ tunnel, base, close }: { tunnel: Tunnel; base: string; c
       <strong>{tunnel.name}</strong>
       <code>{tunnel.id}</code>
       <Notice error>
-        将永久删除此隧道并停止本机连接器。
+        删除后无法恢复，并将同时停止本机连接器。
         {tunnel.connections_unknown
           ? tunnel.connections_warning
           : tunnel.active_connection_count > 0 &&
@@ -254,6 +265,7 @@ type DashboardProps = {
   reliable: boolean
   items: Tunnel[]
   base: string
+  profileKey: string
   profiles: UseQueryResult<Items<Profile>>
   create: () => void
   loading: boolean
@@ -270,6 +282,7 @@ export function Dashboard({
   reliable,
   items,
   base,
+  profileKey,
   profiles,
   create,
   loading,
@@ -303,7 +316,7 @@ export function Dashboard({
     <div className="stack page">
       <div className="row">
         <h1 className="grow">{overview ? '概览' : '隧道管理'}</h1>
-        <Btn disabled={busy} onClick={() => void run(refresh)}>
+        <Btn disabled={busy} onClick={() => void run(() => refresh(true))}>
           <RefreshCw className={busy ? 'animate-spin' : ''} />
           刷新
         </Btn>
@@ -454,7 +467,14 @@ export function Dashboard({
                 </p>
                 {multiple && <p>请通过左侧账号菜单切换账号后查看。</p>}
                 <div className="row justify-center">
-                  <Btn onClick={() => void tunnels.refetch()}>刷新列表</Btn>
+                  <Btn
+                    onClick={() => {
+                      markFresh(base)
+                      void tunnels.refetch()
+                    }}
+                  >
+                    刷新列表
+                  </Btn>
                   <Btn primary onClick={create}>
                     新建隧道
                   </Btn>
@@ -478,7 +498,12 @@ export function Dashboard({
                   {rows.map((t) => (
                     <tr key={t.id}>
                       <td>
-                        <Link className="link" to={'/tunnels/' + encode(t.id)}>
+                        <Link
+                          className="link"
+                          to={'/tunnels/' + encode(t.id)}
+                          onMouseEnter={() => prefetchGet<Detail>(base + '/' + encode(t.id), profileKey)}
+                          onFocus={() => prefetchGet<Detail>(base + '/' + encode(t.id), profileKey)}
+                        >
                           {t.name}
                         </Link>
                         {!overview && (

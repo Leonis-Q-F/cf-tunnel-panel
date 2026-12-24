@@ -45,11 +45,22 @@ func (s *Server) state(k cf.Key, c cf.Config, client *cf.Client) (M, error) {
 }
 
 func (s *Server) readConfig(q *request) (any, error) {
-	c, _, e := s.resolve(q, false)
+	c, p, e := s.resolve(q, false)
 	if e != nil {
 		return nil, e
 	}
-	return s.configState(q, c)
+	key := profileScope(p) + "|config|" + q.key.Account + "|" + q.key.Tunnel
+	if !wantRefresh(q.Request) {
+		if cached, ok := s.cache.getRaw(key); ok {
+			return cached, nil
+		}
+	}
+	out, e := s.configState(q, c)
+	if e != nil {
+		return nil, e
+	}
+	s.cache.set(key, q.key.Account, q.key.Tunnel, out)
+	return out, nil
 }
 
 func (s *Server) configState(q *request, c *cf.Client) (any, error) {
@@ -274,6 +285,7 @@ func (s *Server) mutate(q *request) (any, error) {
 		details["remote_drift_diff"] = cf.Diff(base, live, c)
 		details["proposed_vs_remote_diff"] = cf.Diff(live, next, c)
 		if !preview {
+			s.cache.invalidateTunnel(k.Account, k.Tunnel)
 			latest, e := s.state(k, live, c)
 			if e != nil {
 				return nil, e
@@ -309,6 +321,7 @@ func (s *Server) mutate(q *request) (any, error) {
 	if e = c.Do(ctx, "PUT", k.Path()+"/configurations", payload, nil); e != nil {
 		return nil, e
 	}
+	s.cache.invalidateTunnel(k.Account, k.Tunnel)
 	saved, e := c.Config(ctx, k)
 	if e != nil {
 		return nil, e

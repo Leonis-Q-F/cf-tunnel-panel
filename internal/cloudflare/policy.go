@@ -31,6 +31,64 @@ func unrestricted(v any) bool {
 	return v == nil || Obj(v) != nil && len(Obj(v)) == 0
 }
 
+func emptyList(v any) bool {
+	return v == nil || Array(v) != nil && len(Array(v)) == 0
+}
+
+func unrestrictedCondition(v any) bool {
+	if unrestricted(v) {
+		return true
+	}
+	m := Obj(v)
+	if m == nil || len(m) != 1 {
+		return false
+	}
+	raw, ok := m["request_ip"]
+	if !ok {
+		return false
+	}
+	if unrestricted(raw) {
+		return true
+	}
+	ip := Obj(raw)
+	if ip == nil {
+		return false
+	}
+	for k, item := range ip {
+		if (k != "in" && k != "not_in") || !emptyList(item) {
+			return false
+		}
+	}
+	return true
+}
+
+func unrestrictedMeta(v any) bool {
+	if unrestricted(v) {
+		return true
+	}
+	m := Obj(v)
+	if m == nil {
+		return false
+	}
+	for k, item := range m {
+		switch k {
+		case "label", "scopes":
+			if _, ok := item.(string); !ok {
+				return false
+			}
+		case "editable":
+			switch item.(type) {
+			case string, bool:
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func validScopes(group permissionGroup, scopes []any) bool {
 	if scopes == nil || group.feature != "" && len(scopes) == 0 {
 		return false
@@ -48,16 +106,27 @@ func validScopes(group permissionGroup, scopes []any) bool {
 func plainGroup(m M, catalog bool) bool {
 	for k, v := range m {
 		switch k {
-		case "id", "name", "description":
+		case "id", "name", "description", "category":
 			if _, ok := v.(string); !ok {
+				return false
+			}
+		case "is_selectable":
+			if !catalog {
+				return false
+			}
+			if _, ok := v.(bool); !ok {
 				return false
 			}
 		case "scopes":
 			if !catalog {
 				return false
 			}
-		case "meta", "condition":
-			if !unrestricted(v) {
+		case "meta":
+			if !unrestrictedMeta(v) {
+				return false
+			}
+		case "condition":
+			if !unrestrictedCondition(v) {
 				return false
 			}
 		default:
@@ -84,35 +153,71 @@ func (s *policySet) group(ref M) (permissionGroup, bool) {
 	return group, true
 }
 
-func (c *Client) inspect(ctx context.Context, base, id string) *policySet {
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+func (c *Client) inspect(ctx context.Context, base, id string) (*policySet, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	detail, e := c.Get(ctx, base+id)
-	if e != nil || detail["status"] != "active" || detail["id"] != id || !unrestricted(detail["condition"]) ||
+	if Denied(e) {
+		return nil, true
+	}
+	if e != nil || detail["status"] != "active" || detail["id"] != id || !unrestrictedCondition(detail["condition"]) ||
 		len(Array(detail["policies"])) == 0 {
-		return nil
+		return nil, false
 	}
 	catalog, e := c.List(ctx, base+"permission_groups", nil)
+	if Denied(e) {
+		return nil, true
+	}
 	if e != nil || len(catalog) == 0 {
-		return nil
+		return nil, false
 	}
 	set := &policySet{groups: map[string]M{}}
 	for _, entry := range catalog {
 		key := Str(entry, "id")
 		if !Valid(key) {
-			return nil
+			return nil, false
 		}
 		set.groups[key] = entry
 	}
 	for _, v := range Array(detail["policies"]) {
 		set.rules = append(set.rules, Obj(v))
 	}
-	return set
+	return set, false
 }
 
 type resource struct {
 	id      string
 	account string
+}
+
+func matchResource(key string, value any, target resource, feature string) (bool, bool) {
+	if value == "*" {
+		return matches(key, target, feature)
+	}
+	nested := Obj(value)
+	if len(nested) == 0 {
+		return false, false
+	}
+	const prefix = "com.cloudflare.api.account."
+	account, ok := strings.CutPrefix(key, prefix)
+	if !ok || strings.HasPrefix(account, "zone.") || account != "*" && !Valid(account) {
+		return false, false
+	}
+	accountMatch := account == "*" || account == target.account
+	matched := false
+	for subKey, subVal := range nested {
+		if subVal != "*" {
+			return false, false
+		}
+		zoneID, isZone := strings.CutPrefix(subKey, prefix+"zone.")
+		if !isZone || zoneID != "*" && !Valid(zoneID) {
+			return false, false
+		}
+		if feature == "dns" && accountMatch && (zoneID == "*" || zoneID == target.id) {
+			matched = true
+		}
+	}
+	return matched, true
 }
 
 func matches(key string, target resource, feature string) (bool, bool) {
@@ -138,14 +243,14 @@ func (s *policySet) access(target resource, feature string) string {
 	allowed, unknown := false, false
 	for _, rule := range s.rules {
 		groups, resources := Array(rule["permission_groups"]), Obj(rule["resources"])
-		if !unrestricted(rule["condition"]) || len(groups) == 0 || len(resources) == 0 {
+		if !unrestrictedCondition(rule["condition"]) || len(groups) == 0 || len(resources) == 0 {
 			unknown = true
 			continue
 		}
 		match, write, ambiguous := false, false, false
 		for key, value := range resources {
-			applies, valid := matches(key, target, feature)
-			if !valid || value != "*" {
+			applies, valid := matchResource(key, value, target, feature)
+			if !valid {
 				ambiguous = true
 				continue
 			}

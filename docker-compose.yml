@@ -10,6 +10,7 @@ services:
       PANEL_DATA_DIR: /data
       PANEL_SESSION_TTL: 24h
       PANEL_PROBE_TIMEOUT: 5s
+      PANEL_READ_CACHE_TTL: 30s
       PANEL_LOG_RING_SIZE: "500"
       PANEL_ALLOW_LOOPBACK_PROBE: "true"
       # 仅在所有请求都经过受信任的反向代理时开启。

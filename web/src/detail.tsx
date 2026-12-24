@@ -3,11 +3,10 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { ChevronDown, Copy, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useProfileApi, client, encode, useAction, useGet } from './api'
+import { useProfileApi, client, encode, markFresh, useAction, useGet } from './api'
 import { Art, Cloudflare } from './art'
 import { Rules } from './rules'
 import { Backups } from './changes'
-import { DNS } from './dns'
 import { Local, Process, Remote } from './runner'
 import { OriginFields, originPatch } from './origin'
 import {
@@ -60,24 +59,23 @@ export default function TunnelDetail({ base, profileKey, tunnels, zones }: Props
     readonly: state.readonly || t.config_src !== 'cloudflare' || state.source !== 'cloudflare',
   }
   const reload = async () => {
+    markFresh(url)
     await refetch({ throwOnError: true })
   }
   const short: Record<string, string> = {
     rules: '规则',
-    dns: 'DNS',
     local: '连接器',
     backups: '备份',
     health: '健康',
   }
   const labels = {
     rules: '转发规则',
-    dns: 'DNS 解析',
     local: '本机连接器',
     backups: '备份与回滚',
-    health: '健康与探测',
+    health: '健康检查',
   }
   return (
-    <>
+    <div className="detail-enter">
       <section className="hero">
         <Art />
         <div className="min-w-0">
@@ -127,7 +125,15 @@ export default function TunnelDetail({ base, profileKey, tunnels, zones }: Props
               <code>{t.id}</code>
               <Copy />
             </button>
-            <Btn variant="ghost" size="icon-xs" title="刷新配置" onClick={() => void refetch()}>
+            <Btn
+              variant="ghost"
+              size="icon-xs"
+              title="刷新配置"
+              onClick={() => {
+                markFresh(url)
+                void refetch()
+              }}
+            >
               <RefreshCw className={q.isFetching ? 'animate-spin' : ''} />
             </Btn>
           </div>
@@ -138,11 +144,11 @@ export default function TunnelDetail({ base, profileKey, tunnels, zones }: Props
           <Remote data={t} />
         </Modal>
       )}
-      <Failure error={q.error} retry={refetch} />
+      <Failure error={q.error} retry={reload} />
       {config.readonly && (
         <Notice>
           {t.config_src === 'local'
-            ? '本地配置只读。当前版本仅读写远程托管配置，不改写本地 config.yml。'
+            ? '此隧道使用本地配置，当前仅支持只读查看。'
             : state.readonly_reason || '未能读取可编辑的远程配置，请检查权限后刷新。'}
         </Notice>
       )}
@@ -159,15 +165,13 @@ export default function TunnelDetail({ base, profileKey, tunnels, zones }: Props
         <Probes
           key={state.config_hash}
           url={url}
+          profileKey={profileKey}
           config={config}
           runner={runner}
           tunnel={t}
           zones={zones}
           reload={reload}
         />
-        <TabsContent value="dns">
-          <DNS url={url} hash={config.config_hash} readonly={config.readonly} />
-        </TabsContent>
         <TabsContent value="local">
           {t.config_src !== 'cloudflare' ? (
             <Remote data={t} />
@@ -179,11 +183,12 @@ export default function TunnelDetail({ base, profileKey, tunnels, zones }: Props
           <Backups url={url} readonly={config.readonly} reload={reload} />
         </TabsContent>
       </Tabs>
-    </>
+    </div>
   )
 }
 function Probes({
   url,
+  profileKey,
   config,
   runner,
   tunnel,
@@ -191,6 +196,7 @@ function Probes({
   reload,
 }: {
   url: string
+  profileKey: string
   config: Detail['config_state']
   runner: Runner
   tunnel: Tunnel
@@ -219,19 +225,19 @@ function Probes({
         }
         set(next)
       }
-      toast.success('已探测 ' + (res.results?.length ?? 0) + ' 个源站')
+      toast.success('已检测 ' + (res.results?.length ?? 0) + ' 个源站')
     })
   }
   return (
     <>
       <TabsContent value="rules">
-        <Rules {...{ url, config, zones, results, probe, busy, reload }} />
+        <Rules {...{ url, profileKey, config, zones, results, probe, busy, reload }} />
       </TabsContent>
       <TabsContent value="health">
         <div className="stack">
           <Panel>
             <div className="row">
-              <h2>隧道健康状态</h2>
+              <h2>运行状态</h2>
               <Health status={tunnel.status} />
             </div>
             <Process runner={runner} />
@@ -239,16 +245,15 @@ function Probes({
           <Remote data={tunnel} />
           <Panel>
             <div className="row">
-              <h2 className="grow">源站连通性</h2>
+              <h2 className="grow">源站连通性检测</h2>
               <Btn
                 primary
                 disabled={!hasProbeTargets(config) || busy}
                 onClick={() => probe({ probe_all_rules: true })}
               >
-                探测全部源站
+                检测全部源站
               </Btn>
             </div>
-            <p>{report?.note || '探测在面板运行环境中执行，localhost 和 127.0.0.1 指向容器自身。'}</p>
             <form
               className="stack"
               onSubmit={(e) => {
@@ -267,13 +272,13 @@ function Probes({
                 placeholder="https://app.internal:443"
               />
               <details>
-                <summary>高级设置</summary>
+                <summary>高级选项</summary>
                 <div className="columns">
                   <OriginFields probe />
                 </div>
               </details>
               <Btn type="submit" disabled={busy}>
-                {busy ? '探测中…' : '探测自定义源站'}
+                {busy ? '检测中…' : '开始检测'}
               </Btn>
             </form>
             {report?.results?.length ? (
@@ -282,7 +287,7 @@ function Probes({
                   <div className="row">
                     <Tag tone={r.reachable ? 'good' : 'warn'}>{r.reachable ? '正常' : '异常'}</Tag>
                     <code>
-                      {r.is_catch_all ? '兜底规则' : r.hostname + r.path} → {r.service}
+                      {r.is_catch_all ? '默认兜底' : r.hostname + r.path} → {r.service}
                     </code>
                   </div>
                   <p>
@@ -294,7 +299,7 @@ function Probes({
                 </div>
               ))
             ) : (
-              <Blank>— 未探测</Blank>
+              <Blank>尚未执行检测</Blank>
             )}
           </Panel>
         </div>

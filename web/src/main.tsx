@@ -12,6 +12,8 @@ import {
 import { QueryClientProvider } from '@tanstack/react-query'
 import { Toaster } from 'sonner'
 import {
+  Check,
+  ChevronDown,
   ChevronsUpDown,
   House,
   Network,
@@ -30,15 +32,86 @@ import {
   DropdownMenuItem,
   DropdownMenuGroup,
 } from '@/components/ui/dropdown-menu'
-import { ProfileScope, api, client, clearSession, encode, profilesPath, useAction, useGet } from './api'
-import { Brand, Btn, Choice, Failure, Loading, Modal, Notice, health, tones } from './shared'
+import {
+  ProfileScope,
+  api,
+  client,
+  clearSession,
+  encode,
+  prefetchGet,
+  profilesPath,
+  useAction,
+  useGet,
+} from './api'
+import { Brand, Btn, Failure, Loading, Modal, Notice, health, tones } from './shared'
 import { AuthForm } from './auth'
 import { Dashboard, CreateTunnel, listStatus } from './dashboard'
-import type { Auth, Account, Items, Profile, TunnelList, Zone } from './types'
+import type { Auth, Account, Detail, Items, Profile, TunnelList, Zone } from './types'
 import './style.css'
 const Settings = lazy(() => import('./settings'))
 const TunnelDetail = lazy(() => import('./detail'))
 const system = matchMedia('(prefers-color-scheme: dark)')
+
+function AccountSwitcher({
+  account,
+  choices,
+  loading,
+  align = 'start',
+  fullWidth = false,
+  onSelect,
+}: {
+  account: string
+  choices: Account[]
+  loading: boolean
+  align?: 'start' | 'end'
+  fullWidth?: boolean
+  onSelect: (next: string) => void
+}) {
+  const current = choices.find((a) => a.id === account)
+  const label = current ? current.name || current.id : loading ? '读取账号中…' : '未选择账号'
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild disabled={!account}>
+        <button
+          type="button"
+          className={fullWidth ? 'account-trigger full' : 'account-trigger'}
+          aria-label="切换 Cloudflare 账号"
+          title={label}
+          disabled={!account}
+        >
+          <span className="truncate">{label}</span>
+          <ChevronDown className="account-chevron" />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align={align} className="account-menu">
+        <DropdownMenuGroup>
+          {choices.map((item) => {
+            const name = item.name || item.id
+            const active = item.id === account
+            return (
+              <DropdownMenuItem
+                key={item.id}
+                className="account-option"
+                onSelect={() => {
+                  if (!active) onSelect(item.id)
+                }}
+              >
+                <div className="min-w-0 grow">
+                  <div className="account-option-name">{name}</div>
+                  {item.name && item.name !== item.id && (
+                    <div className="account-option-id">{item.id}</div>
+                  )}
+                </div>
+                {active && <Check className="account-check" />}
+              </DropdownMenuItem>
+            )
+          })}
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
 function App() {
   const [dark, setDark] = useState(() =>
     localStorage.theme ? localStorage.theme === 'dark' : system.matches,
@@ -136,42 +209,33 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
     account ? '/cloudflare/zones?account_id=' + encode(account) : '',
     profileKey,
   )
-  useEffect(() => {
-    if (location.pathname === '/tunnels' && base)
-      void client.refetchQueries(
-        { queryKey: [base, profileKey], stale: true, type: 'active' },
-        { cancelRefetch: false },
-      )
-  }, [base, profileKey, location.pathname])
   const status = listStatus(profiles, accounts, tunnels, !!profile, !!base)
   const items = tunnels.data?.items ?? []
-  const switcher = (
-    <Choice
-      label="切换 Cloudflare 账号"
-      value={account}
-      disabled={!account}
-      options={
-        account
-          ? Object.fromEntries(choices.map((a) => [a.id, a.name || a.id]))
-          : { '': accounts.isLoading ? '读取账号中…' : '未选择账号' }
-      }
-      onChange={(e) => {
-        const next = e.target.value
-        localStorage.setItem('account.' + id, next)
-        select({ ...selection, [profileKey]: next })
-        menu(false)
-        nav('/tunnels')
-      }}
-    />
-  )
+  const switchAccount = (next: string) => {
+    localStorage.setItem('account.' + id, next)
+    select({ ...selection, [profileKey]: next })
+    menu(false)
+    nav('/tunnels')
+  }
   const openCreate = () => {
     menu(false)
     creating({ profileId: id, base })
   }
+  const prefetchTunnel = (tunnelId: string) => {
+    if (base && profileKey) prefetchGet<Detail>(base + '/' + encode(tunnelId), profileKey)
+  }
   const sidebar = (
     <nav className="sidebar" aria-label="管理导航">
       <p>Cloudflare 账号</p>
-      {switcher}
+      <div className="sidebar-account">
+        <AccountSwitcher
+          account={account}
+          choices={choices}
+          loading={accounts.isLoading}
+          fullWidth
+          onSelect={switchAccount}
+        />
+      </div>
       <NavLink to="/" onClick={() => menu(false)}>
         <House />
         概览
@@ -202,7 +266,14 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
         )
       )}
       {items.map((t) => (
-        <NavLink to={'/tunnels/' + encode(t.id)} key={t.id} onClick={() => menu(false)}>
+        <NavLink
+          to={'/tunnels/' + encode(t.id)}
+          key={t.id}
+          title={t.name}
+          onClick={() => menu(false)}
+          onMouseEnter={() => prefetchTunnel(t.id)}
+          onFocus={() => prefetchTunnel(t.id)}
+        >
           <Network />
           <span className="truncate">{t.name}</span>
           <i aria-label={health[t.status]} className={'dot ml-auto ' + tones[t.status]} />
@@ -236,11 +307,19 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
               : '隧道管理'}
         </span>
         <div className="grow" />
-        <div className="account">{switcher}</div>
+        <div className="account">
+          <AccountSwitcher
+            account={account}
+            choices={choices}
+            loading={accounts.isLoading}
+            align="end"
+            onSelect={switchAccount}
+          />
+        </div>
         {theme}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Btn variant="ghost" aria-label="操作员菜单">
+            <Btn variant="ghost" aria-label="操作员菜单" title={username}>
               <UserRound />
               <span className="operator">{username}</span>
               <ChevronsUpDown />
@@ -296,6 +375,7 @@ function Workspace({ username, theme }: { username: string; theme: React.ReactNo
                         overview={path === '/'}
                         items={items}
                         base={base}
+                        profileKey={profileKey}
                         reliable={!!tunnels.data}
                         profiles={profiles}
                         create={openCreate}

@@ -3,7 +3,14 @@ import { QueryClient, useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 
 export const client = new QueryClient({
-  defaultOptions: { queries: { retry: false, staleTime: 15000, refetchOnWindowFocus: false } },
+  defaultOptions: {
+    queries: {
+      retry: false,
+      staleTime: 60_000,
+      gcTime: 10 * 60_000,
+      refetchOnWindowFocus: false,
+    },
+  },
 })
 export const prefix = '/api/v1'
 export class ApiError extends Error {
@@ -26,13 +33,33 @@ export function clearSession() {
   })
 }
 type Method = 'GET' | 'POST' | 'PUT' | 'DELETE'
+
+const forceNext = new Set<string>()
+let forceAllUntil = 0
+
+function withRefresh(path: string, method: Method) {
+  const marked = forceNext.delete(path)
+  if (!marked && Date.now() > forceAllUntil) return path
+  if (method !== 'GET' && !path.endsWith('/dns/check')) return path
+  if (path.includes('refresh=')) return path
+  return path + (path.includes('?') ? '&' : '?') + 'refresh=1'
+}
+
+export function markFresh(path?: string) {
+  if (path) forceNext.add(path)
+  else forceAllUntil = Date.now() + 2500
+}
+
 export async function api<T>(
   path: string,
   method: Method,
   body?: unknown,
-  options?: { signal?: AbortSignal; profileId?: string },
+  options?: { signal?: AbortSignal; profileId?: string; fresh?: boolean },
 ): Promise<T> {
-  const response = await fetch(prefix + path, {
+  const target = options?.fresh
+    ? path + (path.includes('?') ? '&' : '?') + 'refresh=1'
+    : withRefresh(path, method)
+  const response = await fetch(prefix + target, {
     method,
     signal: options?.signal,
     credentials: 'include',
@@ -60,8 +87,8 @@ export const ProfileScope = createContext('')
 export function useProfileApi() {
   const key = useContext(ProfileScope)
   const profileId = key.split(':')[0]
-  return <T>(path: string, method: Method, body?: unknown, signal?: AbortSignal) =>
-    api<T>(path, method, body, { profileId, signal })
+  return <T>(path: string, method: Method, body?: unknown, signal?: AbortSignal, fresh?: boolean) =>
+    api<T>(path, method, body, { profileId, signal, fresh })
 }
 export function useGet<T>(path: string, profileKey?: string, signal?: AbortSignal) {
   return useQuery({
@@ -72,6 +99,15 @@ export function useGet<T>(path: string, profileKey?: string, signal?: AbortSigna
         profileId: profileKey?.split(':')[0],
       }),
     enabled: !!path,
+  })
+}
+export function prefetchGet<T>(path: string, profileKey?: string) {
+  if (!path || !profileKey) return
+  void client.prefetchQuery({
+    queryKey: [path, profileKey],
+    queryFn: ({ signal }) =>
+      api<T>(path, 'GET', undefined, { signal, profileId: profileKey.split(':')[0] }),
+    staleTime: 60_000,
   })
 }
 
@@ -120,7 +156,9 @@ export function useAction() {
   }
   return { busy, run }
 }
-export const refresh = () =>
-  client.invalidateQueries({ predicate: (q) => q.queryKey[0] !== '/auth/status' })
+export const refresh = (force = false) => {
+  if (force) markFresh()
+  return client.invalidateQueries({ predicate: (q) => q.queryKey[0] !== '/auth/status' })
+}
 export const profilesPath = '/cloudflare/profiles'
 export const encode = encodeURIComponent

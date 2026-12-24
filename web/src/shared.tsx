@@ -96,8 +96,9 @@ export function Choice({
   options,
   ...props
 }: ComponentProps<'select'> & { label: string; options: Record<string, string> }) {
+  const current = props.value != null ? options[String(props.value)] : undefined
   return (
-    <select aria-label={label} {...props}>
+    <select aria-label={label} title={props.title ?? current} {...props}>
       {Object.entries(options).map(([key, name]) => (
         <option key={key} value={key}>
           {name}
@@ -111,6 +112,38 @@ export function Check({ children, ...props }: ComponentProps<'input'>) {
     <label className="row cursor-pointer">
       <input type="checkbox" {...props} />
       {children}
+    </label>
+  )
+}
+export function Switch({
+  checked,
+  onChange,
+  disabled,
+  label,
+  description,
+}: {
+  checked: boolean
+  onChange: (checked: boolean) => void
+  disabled?: boolean
+  label: string
+  description?: string
+}) {
+  return (
+    <label className={cn('switch-card', checked && 'on', disabled && 'opacity-60')}>
+      <div className="min-w-0 grow">
+        <div className="switch-title">{label}</div>
+        {description && <p className="mt-0.5">{description}</p>}
+      </div>
+      <span className="switch-track" aria-hidden="true">
+        <input
+          type="checkbox"
+          className="sr-only"
+          checked={checked}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        <span className="switch-thumb" />
+      </span>
     </label>
   )
 }
@@ -132,9 +165,17 @@ export function Blank({ children }: { children: ReactNode }) {
 }
 export function Loading() {
   return (
-    <div role="status">
+    <div role="status" className="loading-shell">
       <span className="sr-only">加载中</span>
-      <Skeleton className="h-28" />
+      <div className="loading-header">
+        <Skeleton className="h-6 w-44 rounded-md" />
+        <Skeleton className="h-4 w-64 rounded-md" />
+      </div>
+      <div className="loading-rows">
+        <Skeleton className="h-12 w-full rounded-lg" />
+        <Skeleton className="h-12 w-full rounded-lg" />
+        <Skeleton className="h-12 w-3/4 rounded-lg" />
+      </div>
     </div>
   )
 }
@@ -186,7 +227,11 @@ export const tones: Record<Tunnel['status'], Tone> = {
   unknown: 'neutral',
 }
 export function Health({ status }: { status: Tunnel['status'] }) {
-  return <Tag tone={tones[status]}>{health[status] || status}</Tag>
+  return (
+    <Tag tone={tones[status]}>
+      <span className={status === 'healthy' ? 'live-text' : undefined}>{health[status] || status}</span>
+    </Tag>
+  )
 }
 const runnerStates = {
   running: '运行中',
@@ -219,10 +264,5 @@ export function value(form: FormData, key: string) {
   return rawValue(form, key).trim()
 }
 export function TokenNote() {
-  return (
-    <p>
-      Cloudflare API Token 用于管理账号、域名、隧道配置和 DNS。Tunnel Token 仅供 cloudflared
-      连接指定隧道，请在隧道详情的「本机连接器」中配置。
-    </p>
-  )
+  return <p>管理账号、域名与隧道配置所需的 Cloudflare API 令牌。</p>
 }

@@ -54,6 +54,7 @@ func (s *Server) profiles(q *request) (any, error) {
 				return nil, e
 			}
 			s.red.SetProfile(p.ID, "")
+			s.cache.invalidateAll()
 			return M{"ok": true}, nil
 		}
 	}
@@ -86,6 +87,7 @@ func (s *Server) profiles(q *request) (any, error) {
 		return nil, e
 	}
 	s.red.SetProfile(p.ID, p.Token)
+	s.cache.invalidateAll()
 	return M{"profile": view(p)}, nil
 }
 
@@ -123,7 +125,7 @@ func (s *Server) resolve(q *request, write bool) (*cf.Client, store.Profile, err
 }
 
 func (s *Server) client(p store.Profile) *cf.Client {
-	client := cf.New(s.cfg.CloudflareAPIBaseURL, p.Token, s.red)
+	client := cf.NewWithTransport(s.cfg.CloudflareAPIBaseURL, p.Token, s.red, s.transport)
 	client.ProfileID = p.ID
 	return client
 }
@@ -133,20 +135,45 @@ func (s *Server) accounts(q *request) (any, error) {
 	if e != nil {
 		return nil, e
 	}
+	key := profileScope(p) + "|accounts"
+	if !wantRefresh(q.Request) {
+		if cached, ok := s.cache.getRaw(key); ok {
+			return cached, nil
+		}
+	}
 	a, w, e := c.Accounts(q.Context(), p.Account)
-	return M{"items": a, "fallback_account_id": p.Account, "warning": w}, e
-}
-
-func (s *Server) zones(q *request) (any, error) {
-	c, _, e := s.resolve(q, false)
 	if e != nil {
 		return nil, e
 	}
-	z, e := c.Zones(q.Context(), q.URL.Query().Get("account_id"))
-	if cf.Denied(e) {
-		return M{"items": []M{}, "complete": false, "warning": "无区域读取权限"}, nil
+	out := M{"items": a, "fallback_account_id": p.Account, "warning": w}
+	s.cache.set(key, "", "", out)
+	return out, nil
+}
+
+func (s *Server) zones(q *request) (any, error) {
+	c, p, e := s.resolve(q, false)
+	if e != nil {
+		return nil, e
 	}
-	return M{"items": z, "complete": e == nil, "warning": ""}, e
+	account := q.URL.Query().Get("account_id")
+	key := profileScope(p) + "|zones|" + account
+	if !wantRefresh(q.Request) {
+		if cached, ok := s.cache.getRaw(key); ok {
+			return cached, nil
+		}
+	}
+	z, e := c.Zones(q.Context(), account)
+	if cf.Denied(e) {
+		out := M{"items": []M{}, "complete": false, "warning": "无区域读取权限"}
+		s.cache.set(key, account, "", out)
+		return out, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	out := M{"items": z, "complete": true, "warning": ""}
+	s.cache.set(key, account, "", out)
+	return out, nil
 }
 
 func (s *Server) verify(q *request) (any, error) {

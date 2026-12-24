@@ -107,7 +107,7 @@ func (c *Client) probe(ctx context.Context, feature, label, unit string, targets
 	return p
 }
 
-func (p probes) combined(policies *policySet) permission {
+func (p probes) combined(policies *policySet, policyDenied bool) permission {
 	if len(p.readable) == 0 {
 		return p.permission
 	}
@@ -128,6 +128,8 @@ func (p probes) combined(policies *policySet) permission {
 		p.Status, p.Write, p.Detail = "read_only", "denied", "策略未授权写入。"
 	case counts["allowed"] > 0:
 		p.Status, p.Write, p.Detail = "partial", "partial", fmt.Sprintf("已确认 %d/%d 项可写。", counts["allowed"], p.Total)
+	case policyDenied:
+		p.Status, p.Write, p.Detail = "read_write_unconfirmed", "unconfirmed", "已确认可读；令牌无 API Tokens: Read 权限，无法读取策略确认写入权限。"
 	default:
 		p.Status, p.Write, p.Detail = "read_write_unconfirmed", "unconfirmed", "已确认可读，写入权限待确认。"
 	}
@@ -164,7 +166,7 @@ func (c *Client) Verify(parent context.Context, account string) (M, error) {
 	if c.IsSecret(account) {
 		account = ""
 	}
-	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	step, stop := context.WithTimeout(ctx, 3*time.Second)
 	base, kind := "/user/tokens/", "user"
@@ -199,10 +201,16 @@ func (c *Client) Verify(parent context.Context, account string) (M, error) {
 	wg.Wait()
 	end()
 	var policies *policySet
+	policyDenied := false
 	if status == "active" && id != "" && (tunnels.Readable > 0 || dns.Readable > 0) {
-		policies = c.inspect(ctx, base, id)
+		policies, policyDenied = c.inspect(ctx, base, id)
 	}
-	permissions := []permission{a, z, tunnels.combined(policies), dns.combined(policies)}
+	permissions := []permission{
+		a,
+		z,
+		tunnels.combined(policies, policyDenied),
+		dns.combined(policies, policyDenied),
+	}
 	warnings := []string{}
 	caps := M{}
 	for _, p := range permissions {
